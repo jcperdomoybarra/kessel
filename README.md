@@ -6,14 +6,14 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 ![Linux](https://img.shields.io/badge/platform-Linux-lightgrey)
 ![Wayland + X11](https://img.shields.io/badge/display-Wayland%20%7C%20X11-orange)
-![Version 1.0.0](https://img.shields.io/badge/version-1.0.0-informational)
+![Version 1.0.1](https://img.shields.io/badge/version-1.0.1-informational)
 
 Kessel reads the accessibility tree (AT-SPI2), the browser (CDP) and local OCR before it looks at a screenshot. It hands your agent stable, token-bound elements and runs whole batches of steps locally. It is built for **Omarchy (Hyprland / Wayland)** and for **XFCE / Hermes Bot Screen**, and it has no mandatory Python dependencies.
 
 **Talk to your desktop:** Superwhisper (built into Omarchy) turns your voice into a prompt, a terminal agent (`Claude Code` / `OpenCode`) plans it, Kessel does it, and a passive Wayland overlay shows each click as it happens. Nothing stays resident: **`0 MB` idle RAM**, no daemons, almost no screenshots.
 
 ```bash
-git clone --branch v1.0.0 --depth 1 https://github.com/jcperdomoybarra/kessel.git ~/.local/share/kessel/src && python3 ~/.local/share/kessel/src/install.py
+git clone --branch v1.0.1 --depth 1 https://github.com/jcperdomoybarra/kessel.git ~/.local/share/kessel/src && python3 ~/.local/share/kessel/src/install.py
 ```
 
 ---
@@ -63,10 +63,10 @@ Same ThinkPad running Omarchy (Hyprland / Wayland), same agent harness (`Hermes 
 **1. Install (Omarchy)**
 
 ```bash
-git clone --branch v1.0.0 --depth 1 https://github.com/jcperdomoybarra/kessel.git ~/.local/share/kessel/src && python3 ~/.local/share/kessel/src/install.py
+git clone --branch v1.0.1 --depth 1 https://github.com/jcperdomoybarra/kessel.git ~/.local/share/kessel/src && python3 ~/.local/share/kessel/src/install.py
 ```
 
-Pinned `v1.0.0`, no `curl | bash`, no AUR, no `npm`. `install.py` is pure stdlib and prints every command before it runs. On a terminal it launches an **interactive wizard**:
+Pinned `v1.0.1`, no `curl | bash`, no AUR, no `npm`. `install.py` is pure stdlib and prints every command before it runs. On a terminal it launches an **interactive wizard**:
 
 1. **Mode**: `Auto (recommended)` builds the venv, links `kessel` into `~/.local/bin`, installs missing official Arch packages with `omarchy pkg add`, wires your harnesses (with `.kessel.bak` backups) and runs `kessel doctor`. `Manual` shows the exact command before each step (venv, pip install, each symlink, each missing package one by one, each harness, the bar widget) and asks `[Y/n]`.
 2. **OCR languages**: your `$LANG` language plus `eng`, and any extra ISO-639-2 codes you type (`fra, deu`).
@@ -80,7 +80,7 @@ It then prints a summary and asks `Proceed? [Y/n]`. Ctrl+C aborts with zero chan
 
 ```bash
 uv venv --system-site-packages --python /usr/bin/python3 ~/.local/share/kessel/venv
-uv pip install --python ~/.local/share/kessel/venv/bin/python git+https://github.com/jcperdomoybarra/kessel@v1.0.0
+uv pip install --python ~/.local/share/kessel/venv/bin/python git+https://github.com/jcperdomoybarra/kessel@v1.0.1
 ln -sf ~/.local/share/kessel/venv/bin/kessel ~/.local/bin/kessel
 kessel setup --dry-run
 kessel setup
@@ -92,8 +92,8 @@ kessel setup
 
 No AUR, no `npm`, no `curl | bash`: system packages come from the official Arch repositories through `omarchy pkg add`.
 
-- `@v1.0.0` pins an immutable tag, as the Omarchy Security Baseline asks, so you install exactly the code you reviewed.
-- `--system-site-packages` with `/usr/bin/python3` lets the venv see the system `python-gobject` (AT-SPI2 needs it). `uv tool install` cannot do this, which is why the venv is created by hand. On other distros, `pipx install --system-site-packages git+https://github.com/jcperdomoybarra/kessel@v1.0.0` works too.
+- `@v1.0.1` pins an immutable tag, as the Omarchy Security Baseline asks, so you install exactly the code you reviewed.
+- `--system-site-packages` with `/usr/bin/python3` lets the venv see the system `python-gobject` (AT-SPI2 needs it). `uv tool install` cannot do this, which is why the venv is created by hand. On other distros, `pipx install --system-site-packages git+https://github.com/jcperdomoybarra/kessel@v1.0.1` works too.
 - OCR languages: `tesseract-data-eng` is always the base. For another language add its package, for example `omarchy pkg add tesseract-data-spa`, or let `kessel setup` do it: it reads `$LANG` (`es_*` → `tesseract-data-spa`, `fr_*` → `tesseract-data-fra`, `de_*` → `tesseract-data-deu`…) and accepts a repeatable `--ocr-lang <iso3>` (`kessel setup --ocr-lang spa --ocr-lang deu`).
 
 **2. Wire your harnesses with `kessel setup`**

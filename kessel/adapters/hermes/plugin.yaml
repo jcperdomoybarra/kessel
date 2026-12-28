@@ -2,5 +2,5 @@ name: kessel
 description: >-
   Kessel — structured-first zero-daemon computer-use backend for any Linux desktop: Wayland (Hyprland,
   KDE, GNOME), X11/EWMH and the Hermes Bot Desktop (AT-SPI2 + MPRIS + minimal visual fallback).
-version: 1.0.0
+version: 1.0.1
 author: jcperdomoybarra

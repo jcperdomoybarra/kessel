@@ -144,7 +144,7 @@ def print_banner(env: dict[str, str]) -> None:
     print()
     for big_k, rest in BANNER_ROWS:
         print(f"  {accent}{big_k}{reset}{bold}{rest}{reset}")
-    print(f"             {dim}━━━ structured-first · 0 MB idle · v1.0.0 ━━━{reset}\n")
+    print(f"             {dim}━━━ structured-first · 0 MB idle · v1.0.1 ━━━{reset}\n")
 
 
 def ask(prompt: str) -> str:

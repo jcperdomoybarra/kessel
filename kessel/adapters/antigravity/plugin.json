@@ -1,7 +1,7 @@
 {
   "name": "kessel",
   "displayName": "Kessel Desktop Automation",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Structured-first desktop automation for Linux: reads the native accessibility tree (AT-SPI2) with a visual fallback only when needed. Zero-daemon: the MCP server exits when idle.",
   "repository": "https://github.com/jcperdomoybarra/kessel",
   "suggestedPrompts": [

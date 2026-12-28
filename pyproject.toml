@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kessel"
-version = "1.0.0"
+version = "1.0.1"
 description = "Structured-first, deterministic, zero-daemon computer-use engine for LLM agents."
 readme = "README.md"
 license = { text = "MIT" }
