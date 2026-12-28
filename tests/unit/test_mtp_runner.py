@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import base64
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -1002,6 +1003,89 @@ def _maximize_perception(driver: MaximizeDriver, *, settle_when_wide: bool = Tru
         return shot, {"settled": False, "no_change": True, "elapsed_s": 5.0}
 
     return {"ocr_png": lambda png: (_screen_lines(png), "fake"), "wait_visual_settled": settled}
+
+
+class NarrowStructuredDriver(MaximizeDriver):
+    """Responsive page: the search control only exists in the AT-SPI/DOM tree once the window is wide."""
+
+    def __init__(self, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.screen = "blank"
+        self.search_button = Element(0, "button", "Search Wikipedia", native_ref=object())
+        self.search_field = Element(0, "entry", "Search", attributes={"editable": True},
+                                    rect=Rect(0, 0, 300, 30, global_rect=(ORIGIN[0] + 100.0, ORIGIN[1] + 40.0, 300.0, 30.0)))
+
+    def inspect(self, window=None, *, seen_only=True, max_elements=200):
+        self.calls.append(("inspect",))
+        shown = [self.search_button, self.search_field] if self.width >= 1000 else []
+        return Snapshot("", window, [replace(e) for e in shown])
+
+
+class NarrowNotFoundRecoveryTests(unittest.TestCase):
+    READ = [{"op": "focus", "window": T3_ID}, {"op": "read_screen", "mode": "structured"}]
+    PRESS = [*READ, {"op": "click_text", "match": "Search Wikipedia"}]
+    FIELD = [*READ, {"op": "click_text", "match": "Search"}]
+
+    def _run(self, steps, *, risk_mode="enforce", **kw):
+        driver = NarrowStructuredDriver(**kw)
+        runner = make_runner(driver, perception={"ocr_png": lambda png: ([], "fake")}, risk_mode=risk_mode)
+        return driver, runner, runner.run(steps)
+
+    def test_structured_press_not_found_on_narrow_window_maximizes_retries_and_restores(self):
+        driver, runner, out = self._run(self.PRESS)
+        self.assertTrue(out["ok"], out)
+        self.assertIn("pressed", out["steps"][-1]["message"])
+        self.assertEqual(len(driver.ops("toggle_maximize")), 2)  # maximize + restore in finally
+        self.assertEqual(driver.width, SIZE[0])
+        self.assertIsNone(runner.ctx.auto_maximized_window_id)
+
+    def test_structured_field_not_found_on_narrow_window_recovers(self):
+        driver, _, out = self._run(self.FIELD)
+        self.assertTrue(out["ok"], out)
+        self.assertIn("'Search'", out["steps"][-1]["message"])
+        self.assertEqual(len(driver.ops("toggle_maximize")), 2)
+        self.assertEqual(driver.width, SIZE[0])
+
+    def test_wide_window_never_maximizes(self):
+        driver, _, out = self._run(self.PRESS, width=1000)
+        self.assertTrue(out["ok"], out)  # found at width >= 1000: happy path
+        driver, _, out = self._run([*self.READ, {"op": "click_text", "match": "Nope"}], width=1000)
+        self.assertEqual(out["error_code"], "text_not_found")
+        self.assertEqual(driver.ops("toggle_maximize"), [])
+
+    def test_found_on_narrow_window_has_no_overhead(self):
+        driver = NarrowStructuredDriver()
+        driver.search_button.label = "Menu"
+        driver.inspect = lambda window=None, **kw: Snapshot("", window, [replace(driver.search_button)])
+        runner = make_runner(driver, perception={"ocr_png": lambda png: ([], "fake")})
+        out = runner.run([*self.READ, {"op": "click_text", "match": "Menu"}])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(driver.ops("toggle_maximize"), [])
+
+    def test_already_maximized_does_not_toggle_again(self):
+        driver = NarrowStructuredDriver()
+        runner = make_runner(driver, perception={"ocr_png": lambda png: ([], "fake")})
+        out = runner.run([*self.READ, {"op": "click_text", "match": "Nope"}], maximize_temporarily=True)
+        self.assertEqual(out["error_code"], "text_not_found")
+        self.assertEqual(len(driver.ops("toggle_maximize")), 2)  # the proactive pair only, no retry cycle
+        self.assertEqual(driver.width, SIZE[0])
+
+    def test_confirmation_required_does_not_maximize(self):
+        driver, _, out = self._run([*self.READ, {"op": "click_text", "match": "Eliminar cuenta"}])
+        self.assertEqual(out["error_code"], "confirmation_required")
+        self.assertEqual(driver.ops("toggle_maximize"), [])
+
+    def test_still_missing_after_maximize_fails_and_restores(self):
+        driver, _, out = self._run([*self.READ, {"op": "click_text", "match": "Nope"}])
+        self.assertEqual(out["error_code"], "text_not_found")
+        self.assertEqual(len(driver.ops("toggle_maximize")), 2)
+        self.assertEqual(driver.width, SIZE[0])
+
+    def test_no_growth_toggles_back_and_keeps_original_failure(self):
+        driver, _, out = self._run(self.PRESS, grows=False)
+        self.assertEqual(out["error_code"], "text_not_found")
+        self.assertEqual(len(driver.ops("toggle_maximize")), 2)
+        self.assertEqual(driver.width, SIZE[0])
 
 
 class MaximizeRecoveryTests(unittest.TestCase):

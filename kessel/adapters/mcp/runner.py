@@ -1577,7 +1577,42 @@ class MtpRunner:
         else:
             self._require_unblocked(self.ctx.window_id)
             note = ""
-        return self._click_text(a) + note
+        try:
+            return self._click_text(a) + note
+        except StepError as e:
+            if e.code != "text_not_found" or not self._maximize_for_not_found():
+                raise
+        return self._click_text(a) + note  # once, on the wide layout; the window is restored by ``run``
+
+    def _maximize_for_not_found(self) -> bool:
+        """Narrow tiled window (responsive page / collapsed toolbar) that lacks the target: maximize it, let the
+        layout reflow and re-read the controls (CDP DOM or AT-SPI2), so the caller can retry once.
+
+        Only on ``text_not_found`` (never a ``confirmation_required`` block), never when already maximized.
+        ``run`` restores the window in ``finally``; a maximize that did not grow the window is undone here.
+        """
+        ctx, wid = self.ctx, self.ctx.window_id
+        win = ctx.window
+        width = ctx.size[0] if ctx.size else (int(win.rect.w) if (win and win.rect) else 0)
+        if (ctx.auto_maximized_window_id is not None or wid is None or not 0 < width < NARROW_WINDOW_MAX_WIDTH
+                or self.engine.blocking_modal(wid) is not None
+                or not callable(getattr(self.engine, "toggle_maximize", None))
+                or not self.engine.toggle_maximize(wid).ok):
+            return False
+        self._sleep(MAXIMIZE_SETTLE_S)
+        win = self.engine.resolve_window(wid)
+        if int(win.rect.w if (win and win.rect) else 0) <= width + 50:
+            self.engine.toggle_maximize(wid)
+            return False
+        ctx.auto_maximized_window_id = wid
+        ctx.window = win
+        ctx.origin = ctx.size = None
+        ctx.screen_dirty = True
+        try:
+            self._read_structured(200)  # fresh controls / DOM at the wide layout (also resets origin and size)
+        except Exception:  # OCR still gets the retry
+            pass
+        return True
 
     def _click_text(self, a: dict[str, Any]) -> str:
         if (self._cdp_snapshot_live() and self.ctx.screen_dirty) or (
