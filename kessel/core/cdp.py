@@ -686,17 +686,25 @@ _LOOKUP_JS = (
     "return el&&el.isConnected?el:null;}"
 )
 
+# Label priority: aria-label > aria-labelledby > visible text > visually-hidden / display:none text (the
+# ``<span>Search</span>`` of a collapsed responsive toggle) > <svg><title> / <img alt> > title (minus the
+# MediaWiki ``[alt-shift-f]`` accesskey hint) > placeholder.
 _LABEL_JS = (
     "function labelOf(el){"
-    "var t=el.tagName.toLowerCase(),s=el.getAttribute('aria-label');"
+    "function nt(x){return String(x||'').replace(/\\s+/g,' ').trim();}"
+    "var t=el.tagName.toLowerCase(),s=nt(el.getAttribute('aria-label'));"
     "if(!s){var lb=el.getAttribute('aria-labelledby');"
-    "if(lb)s=lb.split(/\\s+/).map(function(i){var n=document.getElementById(i);return n?n.textContent:'';}).join(' ');}"
-    "if(!s&&el.labels&&el.labels.length)s=el.labels[0].textContent;"
-    "if(!s&&t==='input'&&['button','submit','reset'].indexOf((el.type||'').toLowerCase())>=0)s=el.value;"
+    "if(lb)s=nt(lb.split(/\\s+/).map(function(i){var n=document.getElementById(i);return n?n.textContent:'';}).join(' '));}"
+    "if(!s&&el.labels&&el.labels.length)s=nt(el.labels[0].textContent);"
+    "if(!s&&t==='input'&&['button','submit','reset'].indexOf((el.type||'').toLowerCase())>=0)s=nt(el.value);"
+    "var ttl=nt(el.getAttribute('title')).replace(/\\s*\\x5b[^\\x5d]*\\x5d\\s*$/,'');"
     "if(!s){if(t==='input'||t==='textarea'||t==='select')"
-    "s=el.getAttribute('placeholder')||el.getAttribute('title')||el.getAttribute('name')||'';"
-    "else s=el.innerText||el.textContent||el.getAttribute('title')||el.getAttribute('alt')||'';}"
-    "return String(s||'').replace(/\\s+/g,' ').trim().slice(0,120);}"
+    "s=nt(el.getAttribute('placeholder'))||ttl||nt(el.getAttribute('name'));"
+    "else{s=nt(el.innerText)||nt(el.textContent);"
+    "if(!s&&el.querySelector){var g=el.querySelector('svg title,img[alt]:not([alt=\"\"])');"
+    "if(g)s=nt(g.tagName.toLowerCase()==='img'?g.getAttribute('alt'):g.textContent);}"
+    "if(!s)s=ttl||nt(el.getAttribute('alt'));}}"
+    "return s.slice(0,120);}"
 )
 
 _COLLECT_JS = (

@@ -1703,6 +1703,10 @@ class MtpRunner:
                 self._check(res)
             # stale structured snapshot: fall through to a fresh visual match
 
+        if self._cdp_snapshot_live() and self._maximize_for_not_found():
+            # narrow responsive page: the control is likely collapsed. Maximize + fresh DOM (~10 ms) before the
+            # slow OCR fallback (or a foreground_required); already-maximized windows make this a no-op.
+            return self._click_text(a)
         if a["delivery_mode"] != "foreground" and self._cdp_snapshot_live():
             raise StepError("foreground_required", (
                 f"'{match}' is not in the page DOM (CDP). If it is drawn on a canvas/image, retry with "
