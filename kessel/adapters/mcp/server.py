@@ -95,14 +95,23 @@ def _tool(name: str, description: str, properties: dict[str, Any] | None = None,
 
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
-    _tool("kessel_doctor", "Check the desktop environment, the active driver and the risk mode."),
-    _tool("kessel_windows", "List windows on every workspace (the focused one first)."),
+    _tool("kessel_doctor",
+          ("Diagnostics only: desktop environment, active driver and risk mode. Call it ONLY after a Kessel "
+           "tool failed; never as a first step (start with kessel_run).")),
+    _tool("kessel_windows",
+          ("List every open desktop window on all workspaces (focused first): id, app, title. Use it to find a "
+           "window id for kessel_run's window argument; not needed before the first kessel_run.")),
     _tool("kessel_run",
-          ("MTP batch executor: run 1..20 flat step objects locally at native speed with local OCR, "
-           "anti-splash/settle waits, Engram UI memory, RiskGuard, and early stop on failure. "
-           "Each step is a FLAT object with 'op' + its arguments directly at top level. "
-           "For web tasks start with {'op':'open_url','url':'https://...'} (CDP-fast, no browser hunting). "
-           "Agents should start directly with kessel_run on turn 1: no kessel_windows/kessel_doctor first."),
+          ("USE THIS FIRST for ANY visible desktop / GUI / real-browser request: open, use or close apps "
+           "(calculator, editor, notes, file manager, slicers, Electron/Qt/GTK apps), click, type, fill forms, "
+           "read what is on screen, or browse real web pages in the user's visible browser. Do NOT fall back "
+           "to bash (pkill, xdotool, scripts) or headless browsers for these. "
+           "Runs 1..20 flat steps ({'op':..., args at top level}) locally with OCR, settle waits, UI memory "
+           "and RiskGuard, stopping at the first failure. Start on turn 1 with launch (apps, optional args) "
+           "or open_url (web); no kessel_windows/kessel_doctor first. Close what you opened with "
+           "{'op':'close'} (closes the pinned window, or window=<id/app>; a Save/Discard prompt is returned "
+           "for you to answer); never pkill. "
+           "return_image defaults to 'on_failure' (PNG only on failure): keep it."),
           {"steps": {"type": "array",
                      "description": ("Ordered list of flat step objects. Examples: "
                                      "{'op':'launch','app':'orca-slicer','args':['/path/a.stl'],'wait_ready':true}, "
@@ -116,6 +125,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                      "{'op':'type','text':'new','clear':true}, "
                                      "{'op':'wait_text','contains':'Done','timeout_s':30}, "
                                      "{'op':'wait_window','title':'Save As'}, "
+                                     "{'op':'close'}, "
                                      "{'op':'read_screen'}."),
                      "items": {"type": "object",
                                "properties": {
@@ -235,7 +245,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
            "coord_space": _COORD_SPACE, "window": _WINDOW, "delivery_mode": _DELIVERY,
            "capture_after": _CAPTURE_AFTER, "wait_ms": _WAIT_MS},
           ("direction",)),
-    _tool("kessel_media", "MPRIS media players: status or control.",
+    _tool("kessel_media",
+          ("Pause, play, toggle, skip or read the status of audio/video playing on the desktop (MPRIS: Spotify, "
+           "browsers, mpv, VLC...). Use this instead of playerctl/dbus in bash or opening the player's UI."),
           {"action": {"type": "string", "enum": ["status", "play", "pause", "toggle", "next", "previous"],
                       "default": "status"},
            "player": {"type": "string", "description": "Player name substring."}}),

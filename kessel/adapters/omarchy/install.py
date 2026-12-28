@@ -1,6 +1,6 @@
 """Install or remove the Kessel CDP plugin of the Omarchy shell. Installs by default; ``--dry-run`` only prints.
 
-    python3 -m kessel.adapters.omarchy.install [--dry-run] [--uninstall] [--target-dir DIR]
+    python3 -m kessel.adapters.omarchy.install [--dry-run] [--uninstall] [--target-dir DIR] [--no-restart]
 
 The plugin (``plugin/``: manifest, ``BarWidget.qml`` with its layer-shell overlay, ``i18n/``) holds no
 user paths: the widget resolves ``$HOME``, ``$XDG_RUNTIME_DIR`` and ``$XDG_CONFIG_HOME`` at run time.
@@ -12,6 +12,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -75,6 +77,21 @@ def apply_install(target: Path) -> None:
             raise
 
 
+def restart_shell(*, which=shutil.which, run=subprocess.run) -> str:
+    """Reload omarchy-shell so it drops the cached QML widget; returns a one-line status for the user."""
+    exe = which("omarchy-restart-shell")
+    if exe is None:
+        return "omarchy-restart-shell no está disponible: reinicia el shell de Omarchy para ver el widget."
+    try:
+        res = run([exe], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                  timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"no se pudo reiniciar el shell de Omarchy ({exc}); reinícialo a mano."
+    if res.returncode != 0:
+        return f"omarchy-restart-shell falló (código {res.returncode}); reinícialo a mano."
+    return "Shell de Omarchy reiniciado."
+
+
 def uninstall_plan(target: Path) -> list[Path]:
     """Only the files this package ships are removed; anything the user added stays."""
     if not (target.exists() or target.is_symlink()):
@@ -97,10 +114,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="kessel.adapters.omarchy.install", description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true", help="only print the plan, change nothing")
     parser.add_argument("--uninstall", action="store_true", help="remove the plugin files")
+    parser.add_argument("--no-restart", action="store_true", help="do not run omarchy-restart-shell afterwards")
     parser.add_argument("--target-dir", type=Path, help=f"plugin directory (default ~/.config/omarchy/plugins/{PLUGIN_ID})")
     args = parser.parse_args(argv)
 
     target = (args.target_dir or default_target()).expanduser()
+    # a custom --target-dir is not the live plugin directory: nothing to reload
+    reload_shell = not args.dry_run and not args.no_restart and args.target_dir is None
     prefix = "DRY-RUN (no se cambia nada). " if args.dry_run else ""
     try:
         if args.uninstall:
@@ -114,6 +134,8 @@ def main(argv: list[str] | None = None) -> int:
             if not args.dry_run:
                 apply_uninstall(target, files)
                 print("Hecho.")
+                if reload_shell:
+                    print(restart_shell())
         else:
             actions = install_plan(target)
             if not actions:
@@ -125,6 +147,8 @@ def main(argv: list[str] | None = None) -> int:
             if not args.dry_run:
                 apply_install(target)
                 print("Hecho. Añade «Kessel CDP» a la barra desde la configuración de Omarchy.")
+                if reload_shell:
+                    print(restart_shell())
     except (InstallError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

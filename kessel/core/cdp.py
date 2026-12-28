@@ -355,6 +355,106 @@ def launch_cdp_browser(
     return {**result, "spawned": True, "pid": proc.pid}
 
 
+def isolated_browser_pids(profile: str | Path, proc_root: str | Path = "/proc") -> list[int]:
+    """PIDs whose argv holds exactly ``--user-data-dir=<profile>``: only Kessel's isolated browser matches."""
+    needle = f"--user-data-dir={profile}".encode()
+    pids: list[int] = []
+    try:
+        entries = list(Path(proc_root).iterdir())
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            argv = (entry / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if needle in argv:
+            pids.append(int(entry.name))
+    return sorted(pids)
+
+
+def _browser_cdp_pid(host: str, port: int, timeout: float) -> int | None:
+    """PID of the browser process behind ``host:port`` as it reports it itself, ``None`` when unknown."""
+    info = _http_get_json(host, port, "/json/version", timeout)
+    ws_url = str(info.get("webSocketDebuggerUrl") or "") if isinstance(info, dict) else ""
+    if not ws_url:
+        return None
+    with CdpWebSocket(ws_url, timeout=timeout) as ws:
+        procs = ws.send_command("SystemInfo.getProcessInfo", timeout=timeout)
+        for p in procs.get("processInfo") or ():
+            if p.get("type") == "browser" and isinstance(p.get("id"), int):
+                return p["id"]
+    return None
+
+
+def _browser_close_via_cdp(host: str, port: int, timeout: float) -> None:
+    info = _http_get_json(host, port, "/json/version", timeout)
+    ws_url = str(info.get("webSocketDebuggerUrl") or "") if isinstance(info, dict) else ""
+    if not ws_url:
+        raise CdpError("No browser WebSocket URL in /json/version.")
+    with CdpWebSocket(ws_url, timeout=timeout) as ws:
+        try:
+            ws.send_command("Browser.close", timeout=timeout)
+        except CdpError:
+            pass  # the exiting browser may drop the socket before answering; survivors get SIGTERM
+
+
+def close_cdp_browser(
+    cfg: CdpConfig | None = None,
+    *,
+    config_path: str | Path | None = None,
+    timeout: float = 5.0,
+    proc_root: str | Path = "/proc",
+    kill: Callable[[int, int], None] = os.kill,
+) -> dict[str, Any]:
+    """Close Kessel's isolated browser (never a personal one) and report what happened.
+
+    Only processes whose argv carries exactly ``--user-data-dir=<validated cfg.profile_dir>`` are ever
+    touched. ``Browser.close`` goes first, and only when the endpoint's browser PID is such a process;
+    survivors get SIGTERM. Never SIGKILL.
+    """
+    import signal
+
+    cfg = cfg or load_cdp_config(config_path)
+    host = validate_loopback_host(cfg.host)
+    port = _validate_port(cfg.port)
+    profile = validate_profile_dir(cfg.profile_dir)
+    info: dict[str, Any] = {"host": host, "port": port, "profile_dir": str(profile)}
+    pids = isolated_browser_pids(profile, proc_root)
+    if not pids:
+        return {"ok": True, "closed": False, "reason": "not_running", **info}
+    method = None
+    if _is_reachable(host, port, 0.3):
+        try:
+            if _browser_cdp_pid(host, port, timeout) in pids:
+                _browser_close_via_cdp(host, port, timeout)
+                method = "Browser.close"
+        except (CdpError, OSError):
+            method = None
+    deadline = time.monotonic() + timeout
+
+    def _wait() -> list[int]:
+        left = isolated_browser_pids(profile, proc_root)
+        while left and time.monotonic() < deadline:
+            time.sleep(0.1)
+            left = isolated_browser_pids(profile, proc_root)
+        return left
+
+    left = _wait() if method else pids
+    if left:
+        for pid in left:
+            try:
+                kill(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        deadline = time.monotonic() + timeout
+        method = f"{method}+SIGTERM" if method else "SIGTERM"
+        left = _wait()
+    return {"ok": not left, "closed": not left, "method": method, "pids": pids, "remaining": left, **info}
+
+
 # ---------------------------------------------------------------------------
 # RFC 6455 WebSocket client
 # ---------------------------------------------------------------------------

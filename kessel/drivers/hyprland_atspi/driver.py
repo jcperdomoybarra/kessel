@@ -94,6 +94,9 @@ class HyprlandAtspiDriver(OSDriver):
     def move_window(self, window_id: str, workspace: str, *, follow: bool = False) -> ActionResult:
         return self.hypr.move_window(window_id, workspace, follow=follow)
 
+    def close_window(self, window_id: str) -> ActionResult:
+        return self.hypr.close_window(window_id)
+
     def focus_window(self, window_id: str) -> ActionResult:
         """Hyprland answers ``ok`` even when it refuses, which it does for the window behind a modal dialog."""
         res = self.hypr.focus_window(window_id)

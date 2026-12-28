@@ -82,6 +82,7 @@ OPS: dict[str, dict[str, tuple[Any, Any]]] = {
                "wait_ready": (bool, True), "wait_seconds": (_NUM, 12.0), "settle_ms": (int, 800)},
     "open_url": {"url": (str, _REQ), "cdp": (bool, True), "wait_ready": (bool, True), "timeout_s": (_NUM, 12.0)},
     "focus": {"window": (_WIN, _REQ)},
+    "close": {"window": (_WIN, None), "wait_s": (_NUM, 3.0)},
     "read_screen": {"window": (_WIN, None), "mode": (str, "auto"), "include_image": (bool, False),
                     "max_elements": (int, 200)},
     "click_text": {"match": (str, _REQ), "window": (_WIN, None), "delivery_mode": (str, "foreground"),
@@ -1457,6 +1458,40 @@ class MtpRunner:
         off = self._fit_on_screen() + front
         self._maybe_proactive_maximize()
         return f"focused {win.app} ({win.id}){off}"
+
+    def _op_close(self, a: dict[str, Any]) -> str:
+        """Close the pinned (or ``window``) window through the window manager, like its close button."""
+        query = a["window"] if a["window"] is not None else self.ctx.window_id
+        if query is None:
+            raise StepError("window_not_found", "No window to close: pin one with launch/focus or pass window.")
+        win = self.engine.resolve_window(query)
+        if win is None:
+            raise StepError("window_not_found", f"No window matches '{query}'.")
+        self._check(self.engine.close_window(win.id))
+        deadline = self._clock() + float(a["wait_s"])
+        while True:
+            if not any(w.id == win.id for w in self.engine.list_windows()):
+                break
+            if self._clock() >= deadline:
+                dlg = self.engine.blocking_modal(win.id)
+                if dlg is not None:
+                    self._bind(dlg)
+                    raise StepError("close_dialog_open", (
+                        f"{win.app} ({win.id}) asked '{dlg.title or '(untitled)'}' ({dlg.id}) before closing; "
+                        "now bound to it: answer it with click_text (Save/Discard is guarded by RiskGuard)."))
+                raise StepError("window_still_open", f"{win.app} ({win.id}) did not close within {a['wait_s']}s.")
+            self._sleep(0.1)
+        if self.ctx.window_id == win.id:
+            self.ctx.window_id = self.ctx.app = self.ctx.window = None
+            self.ctx.origin = self.ctx.size = self.ctx.last_snapshot = None
+            self.ctx.last_ocr_lines, self.ctx.last_ocr_raw = [], []
+            self.ctx.last_png_bytes = self.ctx.last_image_b64 = None
+            self.ctx.last_click_text = None
+        if self.ctx.auto_maximized_window_id == win.id:
+            self.ctx.auto_maximized_window_id = None
+        self.ctx.screen_dirty = True
+        self.ctx.had_action = True
+        return f"closed {win.app} ({win.id})"
 
     def _op_read_screen(self, a: dict[str, Any]) -> str:
         self._settle_dialogs()

@@ -337,10 +337,13 @@ class HyprlandClient:
         )
 
     def close_window(self, window_id: str) -> ActionResult:
-        return self._result(
+        res = self._result(
             "close_window", "hl.dsp.window.close({window=%s})" % _lua_address(window_id),
             "close_failed", window=window_id,
         )
+        if res.ok:
+            return res
+        return self._result("close_window", f"closewindow address:{window_id}", "close_failed", window=window_id)
 
     def move_cursor(self, gx: float, gy: float) -> bool:
         ix, iy = int(round(gx)), int(round(gy))

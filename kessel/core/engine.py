@@ -166,6 +166,22 @@ class KesselEngine:
             return err
         return self.driver.focus_window(window.id)
 
+    def close_window(self, window_query: str | int) -> ActionResult:
+        """Ask the window manager to close the window; drivers without a native close get ``Alt+F4``."""
+        window, err = self._require_window("close_window", window_query)
+        if err:
+            return err
+        native = getattr(self.driver, "close_window", None)
+        if callable(native):
+            return native(window.id)
+        focused = self.driver.focus_window(window.id)
+        if not focused.ok:
+            return focused
+        res = self.driver.keys("alt+f4", delivery_mode="foreground")
+        if res.ok:
+            res.action = "close_window"
+        return res
+
     def select_all_keys(self, window: Window) -> tuple[str | None, str]:
         """``(combo, "")`` that selects all in ``window``, or ``(None, why it cannot be known)``."""
         fn = getattr(self.driver, "select_all_keys", None)

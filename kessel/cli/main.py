@@ -113,6 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("action", nargs="?", default="status", choices=CDP_ACTIONS)
     s.add_argument("--launch", action="store_true", help="also launch the dedicated browser (on/toggle)")
     s.add_argument("--url", help="URL to open when launching")
+    s.add_argument("--keep-open", action="store_true", help="off/toggle: disable CDP but leave the isolated browser open")
     s.add_argument("--port", type=int, metavar="PORT", help="remote debugging port (loopback only)")
     s.add_argument("--browser", metavar="NAME", help="brave, chromium, chrome or an executable name")
     s.add_argument("--profile-dir", metavar="DIR", help="dedicated browser profile directory")
@@ -408,6 +409,8 @@ def _cmd_cdp(args) -> int:
         persist = action in ("on", "off", "toggle") or (action == "launch" and overrides)
         if persist:
             cdp_mod.save_cdp_config(cfg)
+        if action in ("off", "toggle") and not cfg.enabled and not args.keep_open:
+            out["close"] = cdp_mod.close_cdp_browser(cfg)
         should_launch = action == "launch" or (args.launch and action in ("on", "toggle") and cfg.enabled)
         if should_launch:
             out["launch"] = cdp_mod.launch_cdp_browser(cfg, url=args.url)
@@ -415,10 +418,10 @@ def _cmd_cdp(args) -> int:
         status = client.status(probe_when_disabled=action == "launch")
     except cdp_mod.CdpError as e:  # includes CdpSecurityError
         return _cdp_error(str(e), args.json)
-    launch = out.get("launch")
-    ok = launch is None or bool(launch.get("ok"))
+    launch, close = out.get("launch"), out.get("close")
+    ok = (launch is None or bool(launch.get("ok"))) and (close is None or bool(close.get("ok")))
     if args.json:
-        _emit_json({"ok": ok, **status, **({"launch": launch} if launch else {})})
+        _emit_json({"ok": ok, **status, **({"launch": launch} if launch else {}), **({"close": close} if close else {})})
     else:
         state = "enabled" if status["enabled"] else "disabled"
         reach = f"reachable, {status['tabs']} tabs" if status["reachable"] else "not reachable"
@@ -429,6 +432,14 @@ def _cmd_cdp(args) -> int:
                       else f"launch: started {launch.get('browser')} (pid={launch.get('pid', '?')})")
             else:
                 print(f"error [{launch.get('code', 'launch_failed')}]: {launch.get('message', '')}", file=sys.stderr)
+        if close:
+            if close.get("closed"):
+                print(f"close: isolated browser closed ({close.get('method')})")
+            elif close.get("ok"):
+                print("close: isolated browser was not running")
+            else:
+                print(f"error [close_failed]: isolated browser still running (pids {close.get('remaining')})",
+                      file=sys.stderr)
     return EXIT_OK if ok else EXIT_ERROR
 
 
