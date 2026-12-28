@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kessel"
+version = "1.0.0"
+description = "Structured-first, deterministic, zero-daemon computer-use engine for LLM agents."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "jcperdomoybarra" }]
+requires-python = ">=3.11"
+keywords = ["computer-use", "llm", "agents", "mcp", "accessibility", "at-spi", "linux", "wayland", "x11", "automation"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Desktop Environment",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/jcperdomoybarra/kessel"
+Repository = "https://github.com/jcperdomoybarra/kessel"
+Issues = "https://github.com/jcperdomoybarra/kessel/issues"
+Sponsor = "https://ko-fi.com/jcperdomoybarra"
+
+[project.scripts]
+kessel = "kessel.cli.main:main"
+kessel-omarchy-install = "kessel.adapters.omarchy.install:main"
+
+[tool.setuptools.packages.find]
+include = ["kessel*"]
+
+[tool.setuptools.package-data]
+"kessel.adapters.hermes" = ["plugin.yaml"]
+"kessel.adapters.antigravity" = ["plugin.json", "mcp_config.json", "skills/kessel/SKILL.md"]
+"kessel.adapters.omarchy" = ["plugin/*", "plugin/i18n/*"]

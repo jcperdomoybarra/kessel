@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "kessel": {
+      "command": "kessel",
+      "args": ["serve-mcp"]
+    }
+  }
+}

@@ -1,0 +1,1069 @@
+"""Chrome DevTools Protocol bridge for Chromium-family browsers and Electron apps.
+
+Stdlib-only and OS-agnostic. A dedicated, opt-in browser instance (never the
+user's personal profile) is launched with a loopback-only remote debugging
+port; Kessel then reads the DOM and acts on it over a minimal RFC 6455
+WebSocket client. The whole feature sits behind a tiny JSON toggle file so it
+costs zero network calls while disabled.
+"""
+
+from __future__ import annotations
+
+import base64
+import difflib
+import hashlib
+import http.client
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from .types import ActionResult, Element, Rect, Snapshot, Window
+
+ENV_CONFIG = "KESSEL_CDP_CONFIG"
+ENV_PINNED = "KESSEL_PINNED_DISPLAY"  # set when this process may only touch the screen it names
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+MIN_PORT = 1024
+MAX_PORT = 65535
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MAX_MESSAGE_BYTES = 64 * 1024 * 1024
+MAX_HANDSHAKE_BYTES = 64 * 1024
+
+_OP_CONT, _OP_TEXT, _OP_BINARY = 0x0, 0x1, 0x2
+_OP_CLOSE, _OP_PING, _OP_PONG = 0x8, 0x9, 0xA
+
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_BROWSER_TOKENS = ("chromium", "brave", "chrome", "vivaldi", "edge", "electron")
+_TITLE_SUFFIX = re.compile(
+    r"\s+[-–—]\s+(?:brave(?: browser)?|chromium|google chrome|chrome|"
+    r"vivaldi|microsoft edge|electron)(?:\s*\(.*\))?\s*$",
+    re.IGNORECASE,
+)
+_BROWSER_BINARIES = {
+    "brave": ("brave", "brave-browser", "brave-origin"),
+    "chromium": ("chromium", "chromium-browser"),
+    "chrome": ("google-chrome", "google-chrome-stable", "chrome"),
+}
+
+
+class CdpError(Exception):
+    """Any CDP transport, protocol, or configuration failure."""
+
+
+class CdpSecurityError(CdpError):
+    """A request violated the loopback-only or dedicated-profile guarantees."""
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+
+def _default_profile_dir() -> str:
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
+    return str(Path(base) / "kessel" / "brave-cdp-profile")
+
+
+def default_config_path() -> Path:
+    env = os.environ.get(ENV_CONFIG)
+    if env:
+        return Path(env).expanduser()
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "kessel" / "cdp.json"
+
+
+@dataclass
+class CdpConfig:
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 9222
+    profile_dir: str = field(default_factory=_default_profile_dir)
+    browser: str = "brave"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def validate_loopback_host(host: str) -> str:
+    if not isinstance(host, str) or host.strip().lower() not in LOOPBACK_HOSTS:
+        raise CdpSecurityError(
+            f"CDP host {host!r} is not loopback; only {', '.join(LOOPBACK_HOSTS)} are allowed."
+        )
+    return host.strip().lower()
+
+
+def validate_http_url(url: str) -> str:
+    """Allow only plain http(s) URLs; reject option-like strings and file:/javascript:/data: schemes."""
+    if not isinstance(url, str) or not url.strip():
+        raise CdpSecurityError("URL must be a non-empty string.")
+    text = url.strip()
+    if text.startswith("-"):
+        raise CdpSecurityError(f"Refusing URL {url!r}: looks like a command-line option.")
+    parsed = urlparse(text)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise CdpSecurityError(f"Refusing URL {url!r}: only http:// and https:// URLs are allowed.")
+    return text
+
+
+def _validate_port(port: Any) -> int:
+    if isinstance(port, bool) or not isinstance(port, int) or not MIN_PORT <= port <= MAX_PORT:
+        raise CdpError(f"CDP port {port!r} must be an integer in {MIN_PORT}..{MAX_PORT}.")
+    return port
+
+
+def _forbidden_profile_roots() -> tuple[list[Path], list[Path]]:
+    """Return (exact-match paths, paths that also forbid ancestors and descendants)."""
+    home = Path.home()
+    cfg = home / ".config"
+    exact = [Path(home.anchor or "/"), home]
+    guarded = [
+        cfg / "BraveSoftware" / "Brave-Browser",
+        cfg / "chromium",
+        cfg / "vivaldi",
+        cfg / "microsoft-edge",
+        home / "Library" / "Application Support" / "BraveSoftware",
+        home / "Library" / "Application Support" / "Google" / "Chrome",
+        home / "Library" / "Application Support" / "Chromium",
+        home / "AppData" / "Local" / "BraveSoftware",
+        home / "AppData" / "Local" / "Google" / "Chrome",
+        home / "AppData" / "Local" / "Microsoft" / "Edge",
+    ]
+    try:
+        guarded.extend(p for p in cfg.iterdir() if p.name.startswith("google-chrome"))
+    except OSError:
+        pass
+    guarded.append(cfg / "google-chrome")
+    return exact, guarded
+
+
+def _resolve(path: Path) -> Path:
+    try:
+        return path.expanduser().resolve()
+    except (OSError, RuntimeError):
+        return path.expanduser().absolute()
+
+
+def validate_profile_dir(profile_dir: str | Path) -> Path:
+    if not str(profile_dir).strip():
+        raise CdpSecurityError("CDP profile_dir must not be empty.")
+    target = _resolve(Path(profile_dir))
+    exact, guarded = _forbidden_profile_roots()
+    for bad in exact:
+        if target == _resolve(bad):
+            raise CdpSecurityError(f"Refusing CDP profile_dir {str(target)!r}: too broad.")
+    for bad in guarded:
+        bad = _resolve(bad)
+        if target == bad or bad in target.parents or target in bad.parents:
+            raise CdpSecurityError(
+                f"Refusing CDP profile_dir {str(target)!r}: overlaps personal browser profile {str(bad)!r}."
+            )
+    return target
+
+
+def load_cdp_config(path: str | Path | None = None) -> CdpConfig:
+    """Load the toggle file; missing/corrupt files yield the disabled default.
+
+    A parseable file with a non-loopback host or invalid port raises, so a
+    tampered config can never silently widen the attack surface.
+    """
+    cfg_path = Path(path).expanduser() if path else default_config_path()
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return CdpConfig()
+    if not isinstance(raw, dict):
+        return CdpConfig()
+    base = CdpConfig()
+    host = raw.get("host", base.host)
+    port = raw.get("port", base.port)
+    profile = raw.get("profile_dir", base.profile_dir)
+    browser = raw.get("browser", base.browser)
+    cfg = CdpConfig(
+        enabled=raw.get("enabled") is True,
+        host=validate_loopback_host(host),
+        port=_validate_port(port),
+        profile_dir=str(Path(profile).expanduser()) if isinstance(profile, str) and profile else base.profile_dir,
+        browser=browser if isinstance(browser, str) and browser.strip() else base.browser,
+    )
+    return cfg
+
+
+def save_cdp_config(cfg: CdpConfig, path: str | Path | None = None) -> Path:
+    validate_loopback_host(cfg.host)
+    _validate_port(cfg.port)
+    target = Path(path).expanduser() if path else default_config_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".cdp-", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cfg.to_dict(), fh, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def _load_or_default(path: str | Path | None) -> CdpConfig:
+    try:
+        return load_cdp_config(path)
+    except CdpError:
+        return CdpConfig()
+
+
+def set_cdp_enabled(enabled: bool, path: str | Path | None = None) -> CdpConfig:
+    cfg = _load_or_default(path)
+    cfg.enabled = bool(enabled)
+    save_cdp_config(cfg, path)
+    return cfg
+
+
+def toggle_cdp(path: str | Path | None = None) -> CdpConfig:
+    return set_cdp_enabled(not _load_or_default(path).enabled, path)
+
+
+# ---------------------------------------------------------------------------
+# Browser launch
+# ---------------------------------------------------------------------------
+
+
+def resolve_browser_binary(browser: str) -> str | None:
+    name = (browser or "").strip()
+    candidates = _BROWSER_BINARIES.get(name.lower(), (name,) if name else ())
+    for cand in candidates:
+        found = shutil.which(cand)
+        if found:
+            return found
+    return None
+
+
+def _http_get_json(host: str, port: int, path: str, timeout: float) -> Any:
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", path, headers={"Host": f"{host}:{port}"})
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200:
+            raise CdpError(f"GET {path} returned HTTP {resp.status}")
+        return json.loads(body.decode("utf-8"))
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise CdpError(f"GET {path} failed: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def _is_reachable(host: str, port: int, timeout: float) -> bool:
+    try:
+        _http_get_json(host, port, "/json/version", timeout)
+        return True
+    except CdpError:
+        return False
+
+
+def needs_basic_password_store(env: Any = None) -> bool:
+    """True on a private D-Bus session (``dbus-run-session``, e.g. Hermes' Bot Screen): no Secret Service
+    answers there and Chromium blocks every page load waiting for its OSCrypt key ("Cargando..." forever).
+    The user's login bus (``/run/user/<uid>/bus``) keeps the keyring, so saved cookies stay readable."""
+    source = os.environ if env is None else env
+    addr = source.get("DBUS_SESSION_BUS_ADDRESS") or ""
+    if not addr or not hasattr(os, "getuid"):
+        return False
+    return f"unix:path=/run/user/{os.getuid()}/bus" not in addr
+
+
+def launch_cdp_browser(
+    cfg: CdpConfig | None = None,
+    *,
+    config_path: str | Path | None = None,
+    url: str | None = None,
+    spawn: bool = True,
+) -> dict[str, Any]:
+    cfg = cfg or load_cdp_config(config_path)
+    host = validate_loopback_host(cfg.host)
+    port = _validate_port(cfg.port)
+    profile = validate_profile_dir(cfg.profile_dir)
+    info: dict[str, Any] = {
+        "host": host,
+        "port": port,
+        "profile_dir": str(profile),
+        "browser": cfg.browser,
+    }
+    if _is_reachable(host, port, 0.3):
+        return {"ok": True, "already_running": True, **info}
+    if url is not None and url.startswith("-"):
+        raise CdpError(f"Refusing URL {url!r}: looks like a command-line option.")
+    binary = resolve_browser_binary(cfg.browser)
+    if binary is None:
+        return {
+            "ok": False,
+            "already_running": False,
+            "code": "browser_not_found",
+            "message": f"Could not find a {cfg.browser!r} executable on PATH.",
+            **info,
+        }
+    argv = [
+        binary,
+        f"--remote-debugging-address={host}",
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if needs_basic_password_store():
+        argv.append("--password-store=basic")
+    if url:
+        argv.append(url)
+    result = {"ok": True, "already_running": False, "spawned": False, "argv": argv, **info}
+    if not spawn:
+        return result
+    profile.mkdir(parents=True, exist_ok=True)
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            **kwargs,
+        )
+    except OSError as exc:
+        return {**result, "ok": False, "code": "spawn_failed", "message": str(exc)}
+    return {**result, "spawned": True, "pid": proc.pid}
+
+
+# ---------------------------------------------------------------------------
+# RFC 6455 WebSocket client
+# ---------------------------------------------------------------------------
+
+
+def _mask(payload: bytes, key: bytes) -> bytes:
+    n = len(payload)
+    if not n:
+        return payload
+    stream = (key * (n // 4 + 1))[:n]
+    return (int.from_bytes(payload, "big") ^ int.from_bytes(stream, "big")).to_bytes(n, "big")
+
+
+class CdpWebSocket:
+    """Minimal loopback-only WebSocket client speaking CDP JSON messages."""
+
+    def __init__(self, url: str, *, timeout: float = 5.0) -> None:
+        self.url = url
+        self.timeout = timeout
+        self._sock: socket.socket | None = None
+        self._buf = b""
+        self._next_id = 0
+
+    def __enter__(self) -> "CdpWebSocket":
+        return self.connect()
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def connect(self) -> "CdpWebSocket":
+        parsed = urlparse(self.url)
+        if parsed.scheme != "ws":
+            raise CdpError(f"Unsupported WebSocket scheme {parsed.scheme!r}; only ws:// is allowed.")
+        host = validate_loopback_host(parsed.hostname or "")
+        port = parsed.port or 80
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        try:
+            sock = socket.create_connection((host, port), timeout=self.timeout)
+        except OSError as exc:
+            raise CdpError(f"Cannot connect to {host}:{port}: {exc}") from exc
+        self._sock = sock
+        try:
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            netloc = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            request = (
+                f"GET {path} HTTP/1.1\r\nHost: {netloc}\r\nUpgrade: websocket\r\n"
+                f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            sock.sendall(request.encode("ascii"))
+            self._finish_handshake(key)
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def _finish_handshake(self, key: str) -> None:
+        deadline = self.timeout
+        assert self._sock is not None
+        self._sock.settimeout(deadline)
+        data = b""
+        try:
+            while b"\r\n\r\n" not in data:
+                chunk = self._sock.recv(4096)
+                if not chunk:
+                    raise CdpError("Connection closed during WebSocket handshake.")
+                data += chunk
+                if len(data) > MAX_HANDSHAKE_BYTES:
+                    raise CdpError("WebSocket handshake response too large.")
+        except OSError as exc:
+            raise CdpError(f"WebSocket handshake failed: {exc}") from exc
+        head, _, rest = data.partition(b"\r\n\r\n")
+        self._buf = rest
+        lines = head.decode("latin-1").split("\r\n")
+        parts = lines[0].split(" ", 2)
+        if len(parts) < 2 or parts[1] != "101":
+            raise CdpError(f"WebSocket upgrade refused: {lines[0]!r}")
+        headers = {}
+        for line in lines[1:]:
+            name, _, value = line.partition(":")
+            headers[name.strip().lower()] = value.strip()
+        expected = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+        if headers.get("sec-websocket-accept") != expected:
+            raise CdpError("Sec-WebSocket-Accept mismatch in handshake.")
+
+    def close(self) -> None:
+        sock, self._sock = self._sock, None
+        if sock is None:
+            return
+        try:
+            sock.sendall(self._frame(_OP_CLOSE, struct.pack(">H", 1000)))
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    # -- framing ----------------------------------------------------------
+
+    @staticmethod
+    def _frame(opcode: int, payload: bytes) -> bytes:
+        n = len(payload)
+        head = bytes([0x80 | opcode])
+        if n < 126:
+            head += bytes([0x80 | n])
+        elif n <= 0xFFFF:
+            head += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        key = os.urandom(4)
+        return head + key + _mask(payload, key)
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        if self._sock is None:
+            raise CdpError("WebSocket is not connected.")
+        try:
+            self._sock.sendall(self._frame(opcode, payload))
+        except OSError as exc:
+            raise CdpError(f"WebSocket send failed: {exc}") from exc
+
+    def _recv_exact(self, n: int, deadline: float) -> bytes:
+        import time
+
+        sock = self._sock
+        if sock is None:
+            raise CdpError("WebSocket is not connected.")
+        while len(self._buf) < n:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CdpError("Timed out waiting for CDP response.")
+            sock.settimeout(remaining)
+            try:
+                chunk = sock.recv(max(65536, n - len(self._buf)))
+            except socket.timeout as exc:
+                raise CdpError("Timed out waiting for CDP response.") from exc
+            except OSError as exc:
+                raise CdpError(f"WebSocket receive failed: {exc}") from exc
+            if not chunk:
+                raise CdpError("WebSocket closed by peer.")
+            self._buf += chunk
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def _read_frame(self, deadline: float) -> tuple[bool, int, bytes]:
+        b0, b1 = self._recv_exact(2, deadline)
+        fin, opcode = bool(b0 & 0x80), b0 & 0x0F
+        length = b1 & 0x7F
+        if length == 126:
+            (length,) = struct.unpack(">H", self._recv_exact(2, deadline))
+        elif length == 127:
+            (length,) = struct.unpack(">Q", self._recv_exact(8, deadline))
+        if length > MAX_MESSAGE_BYTES:
+            raise CdpError("WebSocket frame exceeds size limit.")
+        key = self._recv_exact(4, deadline) if b1 & 0x80 else b""
+        payload = self._recv_exact(length, deadline)
+        if key:
+            payload = _mask(payload, key)
+        return fin, opcode, payload
+
+    def recv_text(self, deadline: float) -> str:
+        """Read one complete data message, answering pings and honoring close."""
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            fin, opcode, payload = self._read_frame(deadline)
+            if opcode == _OP_PING:
+                self._send_frame(_OP_PONG, payload)
+                continue
+            if opcode == _OP_PONG:
+                continue
+            if opcode == _OP_CLOSE:
+                try:
+                    self._send_frame(_OP_CLOSE, payload[:2])
+                except CdpError:
+                    pass
+                raise CdpError("WebSocket closed by peer.")
+            if opcode in (_OP_TEXT, _OP_BINARY, _OP_CONT):
+                chunks.append(payload)
+                total += len(payload)
+                if total > MAX_MESSAGE_BYTES:
+                    raise CdpError("WebSocket message exceeds size limit.")
+                if fin:
+                    break
+            else:
+                raise CdpError(f"Unsupported WebSocket opcode {opcode}.")
+        try:
+            return b"".join(chunks).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise CdpError("WebSocket message is not valid UTF-8.") from exc
+
+    # -- CDP --------------------------------------------------------------
+
+    def send_command(
+        self, method: str, params: dict[str, Any] | None = None, timeout: float = 5.0
+    ) -> dict[str, Any]:
+        import time
+
+        self._next_id += 1
+        msg_id = self._next_id
+        self._send_frame(
+            _OP_TEXT,
+            json.dumps({"id": msg_id, "method": method, "params": params or {}}).encode("utf-8"),
+        )
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                msg = json.loads(self.recv_text(deadline))
+            except ValueError:
+                continue
+            if not isinstance(msg, dict) or msg.get("id") != msg_id:
+                continue  # async event or foreign response
+            err = msg.get("error")
+            if err:
+                detail = err.get("message", err) if isinstance(err, dict) else err
+                raise CdpError(f"{method} failed: {detail}")
+            result = msg.get("result")
+            return result if isinstance(result, dict) else {}
+
+
+# ---------------------------------------------------------------------------
+# DOM scripts (the marker comments make each script identifiable in logs/tests)
+# ---------------------------------------------------------------------------
+
+_LOOKUP_JS = (
+    "function kfind(id){var el=document.querySelector('[data-kessel-id=\"'+id+'\"]');"
+    "return el&&el.isConnected?el:null;}"
+)
+
+_LABEL_JS = (
+    "function labelOf(el){"
+    "var t=el.tagName.toLowerCase(),s=el.getAttribute('aria-label');"
+    "if(!s){var lb=el.getAttribute('aria-labelledby');"
+    "if(lb)s=lb.split(/\\s+/).map(function(i){var n=document.getElementById(i);return n?n.textContent:'';}).join(' ');}"
+    "if(!s&&el.labels&&el.labels.length)s=el.labels[0].textContent;"
+    "if(!s&&t==='input'&&['button','submit','reset'].indexOf((el.type||'').toLowerCase())>=0)s=el.value;"
+    "if(!s){if(t==='input'||t==='textarea'||t==='select')"
+    "s=el.getAttribute('placeholder')||el.getAttribute('title')||el.getAttribute('name')||'';"
+    "else s=el.innerText||el.textContent||el.getAttribute('title')||el.getAttribute('alt')||'';}"
+    "return String(s||'').replace(/\\s+/g,' ').trim().slice(0,120);}"
+)
+
+_COLLECT_JS = (
+    r"""/*kessel:collect*/(function(seenOnly,maxElements){
+var SEL='a[href],button,input:not([type=hidden]),textarea,select,[role=button],[role=link],'+
+'[role=checkbox],[role=radio],[role=switch],[role=tab],[role=menuitem],[role=menuitemcheckbox],'+
+'[role=menuitemradio],[role=option],[role=combobox],[role=textbox],[role=searchbox],[role=slider],'+
+'[role=spinbutton],[contenteditable=""],[contenteditable="true"],[tabindex]:not([tabindex^="-"])';
+var vw=window.innerWidth||document.documentElement.clientWidth;
+var vh=window.innerHeight||document.documentElement.clientHeight;
+var seq=window.__kesselSeq||0,out=[],truncated=false;
+function roleOf(el){
+ var ar=el.getAttribute('role');if(ar)return ar.split(' ')[0].toLowerCase();
+ var t=el.tagName.toLowerCase();
+ if(t==='a')return 'link';if(t==='button')return 'button';
+ if(t==='select')return 'combobox';if(t==='textarea')return 'textbox';
+ if(t==='input'){var ty=(el.getAttribute('type')||'text').toLowerCase();
+  if(ty==='checkbox')return 'checkbox';if(ty==='radio')return 'radio';
+  if(['button','submit','reset','image'].indexOf(ty)>=0)return 'button';
+  if(ty==='range')return 'slider';if(ty==='search')return 'searchbox';return 'textbox';}
+ if(el.isContentEditable)return 'textbox';return 'generic';}
+"""
+    + _LABEL_JS
+    + r"""
+function valueOf(el){
+ var t=el.tagName.toLowerCase();
+ if(t==='input'){var ty=(el.type||'').toLowerCase();if(ty==='password')return '';
+  if(ty==='checkbox'||ty==='radio')return el.checked?'true':'false';return String(el.value).slice(0,500);}
+ if(t==='textarea'||t==='select')return String(el.value).slice(0,500);
+ if(el.isContentEditable)return String(el.textContent||'').slice(0,500);return '';}
+var nodes=document.querySelectorAll(SEL);
+for(var i=0;i<nodes.length;i++){
+ var el=nodes[i],r=el.getBoundingClientRect();
+ if(r.width<=0||r.height<=0)continue;
+ var cs=window.getComputedStyle(el);
+ if(cs.visibility==='hidden'||cs.display==='none'||parseFloat(cs.opacity)===0)continue;
+ if(seenOnly&&!(r.bottom>0&&r.right>0&&r.top<vh&&r.left<vw))continue;
+ if(out.length>=maxElements){truncated=true;break;}
+ var id=el.getAttribute('data-kessel-id');
+ if(!id){seq++;id='k'+seq;el.setAttribute('data-kessel-id',id);}
+ out.push({id:id,role:roleOf(el),label:labelOf(el),value:valueOf(el),tag:el.tagName.toLowerCase(),
+  disabled:!!el.disabled,x:r.left,y:r.top,w:r.width,h:r.height});}
+window.__kesselSeq=seq;
+return {w:vw,h:vh,truncated:truncated,elements:out};})"""
+)
+
+_VERIFY_JS = (
+    "/*kessel:verify*/(function(id){" + _LOOKUP_JS + _LABEL_JS
+    + "var el=kfind(id);if(!el)return {found:false};"
+    "var r=el.getBoundingClientRect();"
+    "return {found:true,label:labelOf(el),visible:r.width>0&&r.height>0};})"
+)
+
+_PRESS_JS = (
+    "/*kessel:press*/(function(id){" + _LOOKUP_JS
+    + "var el=kfind(id);if(!el)return {found:false};"
+    "if(el.disabled)return {found:true,disabled:true,x:0,y:0,w:0,h:0};"
+    "el.scrollIntoView({block:'center',inline:'center'});var r=el.getBoundingClientRect();"
+    "if(r.width<=0||r.height<=0)return {found:true,disabled:false,x:0,y:0,w:r.width,h:r.height};"
+    "if(typeof el.focus==='function')el.focus();"
+    "el.click();"
+    "return {found:true,clicked:true,disabled:false,x:r.left+r.width/2,y:r.top+r.height/2,w:r.width,h:r.height};})"
+)
+
+_FILL_JS = (
+    "/*kessel:fill-prepare*/(function(id){" + _LOOKUP_JS + "var el=kfind(id);if(!el)return {found:false};"
+    "el.scrollIntoView({block:'center'});el.focus();var t=el.tagName.toLowerCase();"
+    "if(t==='input'||t==='textarea'){"
+    "var ty=(el.type||'text').toLowerCase();"
+    "if(['checkbox','radio','button','submit','reset','image','file','range','color'].indexOf(ty)>=0)"
+    "return {found:true,editable:false};"
+    "var proto=t==='input'?HTMLInputElement.prototype:HTMLTextAreaElement.prototype;"
+    "var d=Object.getOwnPropertyDescriptor(proto,'value');"
+    "if(d&&d.set)d.set.call(el,'');else el.value='';"
+    "el.dispatchEvent(new Event('input',{bubbles:true}));"
+    "try{el.select();}catch(e){}}"
+    "else if(el.isContentEditable){var sel=window.getSelection(),rg=document.createRange();"
+    "rg.selectNodeContents(el);sel.removeAllRanges();sel.addRange(rg);document.execCommand('delete');}"
+    "else return {found:true,editable:false};"
+    "return {found:true,editable:true,focused:document.activeElement===el};})"
+)
+
+_READBACK_JS = (
+    "/*kessel:readback*/(function(id){" + _LOOKUP_JS + "var el=kfind(id);if(!el)return null;"
+    "var t=el.tagName.toLowerCase();if(t==='input'||t==='textarea')return String(el.value);"
+    "return el.isContentEditable?String(el.innerText||el.textContent||''):null;})"
+)
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def _strip_browser_suffix(title: str) -> str:
+    return _TITLE_SUFFIX.sub("", title or "").strip()
+
+
+class CdpClient:
+    """High-level, enable-gated CDP operations for browser windows."""
+
+    def __init__(
+        self,
+        config_path: str | Path | None = None,
+        config: CdpConfig | None = None,
+        probe_timeout: float = 0.15,
+        command_timeout: float = 4.0,
+    ) -> None:
+        self._config_path = config_path
+        self._config = config
+        self.probe_timeout = probe_timeout
+        self.command_timeout = command_timeout
+        # The debugging port says nothing about which screen its browser is on. When set, only a browser
+        # whose process owns one of these windows (PIDs) is ever read or driven.
+        self.screen_pids: Callable[[], set[int]] | None = None
+        self._screen_ok = ""  # browser id already matched to this screen
+
+    # -- config / status --------------------------------------------------
+
+    def _cfg(self) -> CdpConfig:
+        return self._config if self._config is not None else load_cdp_config(self._config_path)
+
+    def is_enabled(self) -> bool:
+        try:
+            return self._cfg().enabled
+        except CdpError:
+            return False
+
+    def status(self, probe_when_disabled: bool = False) -> dict[str, Any]:
+        error = ""
+        try:
+            cfg = self._cfg()
+        except CdpError as exc:
+            cfg, error = CdpConfig(), str(exc)
+        out: dict[str, Any] = {
+            "enabled": cfg.enabled,
+            "reachable": False,
+            "host": cfg.host,
+            "port": cfg.port,
+            "tabs": 0,
+            "profile_dir": cfg.profile_dir,
+            "browser": cfg.browser,
+        }
+        if error:
+            out["error"] = error
+        if (cfg.enabled or probe_when_disabled) and not error:
+            try:
+                out["tabs"] = len(self._targets(cfg))
+                out["reachable"] = True
+            except CdpError:
+                pass
+        return out
+
+    # -- targets ----------------------------------------------------------
+
+    def _on_screen(self, cfg: CdpConfig) -> bool:
+        if self.screen_pids is None:
+            return True
+        info = _http_get_json(validate_loopback_host(cfg.host), cfg.port, "/json/version", self.probe_timeout)
+        ws_url = str(info.get("webSocketDebuggerUrl") or "") if isinstance(info, dict) else ""
+        if not ws_url:
+            return False
+        if ws_url != self._screen_ok:
+            with CdpWebSocket(ws_url, timeout=self.command_timeout) as ws:
+                procs = ws.send_command("SystemInfo.getProcessInfo", timeout=self.command_timeout)
+            pids = {p.get("id") for p in procs.get("processInfo") or () if p.get("type") == "browser"}
+            if not pids & self.screen_pids():
+                return False
+            self._screen_ok = ws_url
+        return True
+
+    def is_foreign(self) -> bool:
+        """A browser answers on the port but none of its windows is on this process's screen."""
+        cfg = self._cfg()
+        if self.screen_pids is None or not _is_reachable(cfg.host, cfg.port, self.probe_timeout):
+            return False
+        try:
+            return not self._on_screen(cfg)
+        except (CdpError, OSError):
+            return True
+
+    def _targets(self, cfg: CdpConfig) -> list[dict[str, Any]]:
+        if not self._on_screen(cfg):
+            raise CdpError("The CDP browser is open on another screen.")
+        raw = _http_get_json(validate_loopback_host(cfg.host), cfg.port, "/json/list", self.probe_timeout)
+        if not isinstance(raw, list):
+            raise CdpError("Unexpected /json/list payload.")
+        out = []
+        for item in raw:
+            if not isinstance(item, dict) or item.get("type") != "page":
+                continue
+            url = str(item.get("url", ""))
+            if url.startswith(("devtools://", "chrome-extension://")):
+                continue
+            out.append(item)
+        return out
+
+    def list_targets(self) -> list[dict[str, Any]]:
+        try:
+            return self._targets(self._cfg())
+        except CdpError:
+            return []
+
+    @staticmethod
+    def is_browser_window(window: Window) -> bool:
+        app = (window.app or "").lower()
+        return any(tok in app for tok in _BROWSER_TOKENS)
+
+    @staticmethod
+    def match_target(window: Window, targets: list[dict[str, Any]]) -> dict[str, Any] | None:
+        want = _norm(_strip_browser_suffix(window.title))
+        if not want or not targets:
+            return None
+        titled = [(_norm(str(t.get("title", ""))), t) for t in targets]
+        for title, target in titled:
+            if title == want:
+                return target
+        best: tuple[float, dict[str, Any]] | None = None
+        for title, target in titled:
+            if not title:
+                continue
+            if want in title or title in want:
+                score = 0.8 + 0.2 * min(len(want), len(title)) / max(len(want), len(title))
+            else:
+                score = difflib.SequenceMatcher(None, want, title).ratio()
+            if best is None or score > best[0]:
+                best = (score, target)
+        return best[1] if best and best[0] >= 0.75 else None
+
+    def _pick_target(self, cfg: CdpConfig, target_id: str | None) -> dict[str, Any]:
+        targets = self._targets(cfg)
+        if target_id:
+            targets = [t for t in targets if t.get("id") == target_id]
+        if not targets:
+            raise CdpError(f"No CDP page target found{f' for {target_id!r}' if target_id else ''}.")
+        return targets[0]
+
+    # -- DOM access -------------------------------------------------------
+
+    def _ws_url(self, target: dict[str, Any], cfg: CdpConfig) -> str:
+        url = target.get("webSocketDebuggerUrl")
+        if isinstance(url, str) and url:
+            return url
+        return f"ws://{cfg.host}:{cfg.port}/devtools/page/{target.get('id', '')}"
+
+    def _eval(self, ws: CdpWebSocket, expression: str, *, user_gesture: bool = False) -> Any:
+        params: dict[str, Any] = {
+            "expression": expression,
+            "returnByValue": True,
+            "awaitPromise": False,
+        }
+        if user_gesture:
+            params["userGesture"] = True
+        res = ws.send_command("Runtime.evaluate", params, timeout=self.command_timeout)
+        if res.get("exceptionDetails"):
+            detail = res["exceptionDetails"]
+            text = detail.get("text", "") if isinstance(detail, dict) else str(detail)
+            raise CdpError(f"JavaScript exception: {text}")
+        inner = res.get("result")
+        return inner.get("value") if isinstance(inner, dict) else None
+
+    def inspect_window(
+        self, window: Window, *, seen_only: bool = True, max_elements: int = 200
+    ) -> Snapshot | None:
+        if not self.is_enabled() or not self.is_browser_window(window):
+            return None
+        try:
+            cfg = self._cfg()
+            target = self.match_target(window, self._targets(cfg))
+            if target is None:
+                return None
+            ws_url = self._ws_url(target, cfg)
+            with CdpWebSocket(ws_url, timeout=self.command_timeout) as ws:
+                expr = f"{_COLLECT_JS}({json.dumps(bool(seen_only))},{int(max_elements)})"
+                data = self._eval(ws, expr)
+        except (CdpError, OSError):
+            return None
+        if not isinstance(data, dict) or not data.get("elements"):
+            return None
+        vw = int(data.get("w", 0) or 0)
+        vh = int(data.get("h", 0) or 0)
+        win_g = window.rect.global_rect if window and window.rect else None
+        scale = (float(win_g[2]) / float(vw)) if (win_g and vw > 0) else 1.0
+        chrome_top = max(0.0, float(win_g[3]) - float(vh) * scale) if (win_g and vh > 0) else 0.0
+        elements = []
+        for i, raw in enumerate(data["elements"]):
+            ex, ey = float(raw.get("x", 0)), float(raw.get("y", 0))
+            ew, eh = float(raw.get("w", 0)), float(raw.get("h", 0))
+            grect = (
+                (float(win_g[0]) + ex * scale, float(win_g[1]) + chrome_top + ey * scale, ew * scale, eh * scale)
+                if win_g
+                else None
+            )
+            elements.append(
+                Element(
+                    index=i,
+                    role=str(raw.get("role", "generic")),
+                    label=str(raw.get("label", "")),
+                    value=str(raw.get("value", "")),
+                    rect=Rect(x=ex, y=ey, w=ew, h=eh, global_rect=grect),
+                    attributes={
+                        "backend": "cdp",
+                        "cdp_ws_url": ws_url,
+                        "cdp_target_id": str(target.get("id", "")),
+                        "cdp_kessel_id": str(raw.get("id", "")),
+                        "tag": str(raw.get("tag", "")),
+                        "disabled": bool(raw.get("disabled", False)),
+                    },
+                )
+            )
+        return Snapshot(
+            snapshot_id=uuid.uuid4().hex[:12],
+            window=window,
+            elements=elements,
+            width=int(data.get("w", 0) or 0),
+            height=int(data.get("h", 0) or 0),
+            mode="cdp",
+            note=f"cdp: {len(elements)} interactive DOM elements",
+            truncated=bool(data.get("truncated", False)),
+        )
+
+    def navigate(
+        self, url: str, *, target_id: str | None = None, wait_ready: bool = True, timeout: float = 8.0
+    ) -> dict[str, Any]:
+        """Navigate a page target to an http(s) URL; optionally poll until ``readyState == complete``."""
+        url = validate_http_url(url)
+        cfg = self._cfg()
+        target = self._pick_target(cfg, target_id)
+        deadline = time.monotonic() + timeout
+        ready = False
+        with CdpWebSocket(self._ws_url(target, cfg), timeout=self.command_timeout) as ws:
+            ws.send_command("Page.navigate", {"url": url}, timeout=self.command_timeout)
+            while wait_ready:
+                try:
+                    ready = self._eval(ws, "document.readyState") == "complete"
+                except CdpError:
+                    ready = False  # context may be swapping mid-navigation
+                if ready or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.08)
+        return {"ok": True, "url": url, "target_id": str(target.get("id", "")), "ready": ready}
+
+    def wait_dom_settled(
+        self, target_id: str | None = None, *, stable_ms: int = 250, timeout_s: float = 8.0
+    ) -> dict[str, Any]:
+        """Poll one WebSocket until the DOM signature is unchanged for ``stable_ms`` on a complete page."""
+        expr = ("document.readyState+'|'+(document.body?document.body.childElementCount:0)"
+                "+'|'+(document.title||'')")
+        try:
+            cfg = self._cfg()
+            target = self._pick_target(cfg, target_id)
+            deadline = time.monotonic() + timeout_s
+            last_sig, since = None, 0.0
+            with CdpWebSocket(self._ws_url(target, cfg), timeout=self.command_timeout) as ws:
+                while True:
+                    now = time.monotonic()
+                    try:
+                        sig = self._eval(ws, expr)
+                    except CdpError:
+                        sig = None
+                    if sig != last_sig:
+                        last_sig, since = sig, now
+                    if (isinstance(sig, str) and sig.startswith("complete|")
+                            and (now - since) * 1000 >= stable_ms):
+                        return {"settled": True, "ready_state": "complete"}
+                    if now >= deadline:
+                        return {"settled": False}
+                    time.sleep(0.08)
+        except (CdpError, OSError):
+            return {"settled": False}
+
+    @staticmethod
+    def _element_ref(element: Element) -> tuple[str, str]:
+        attrs = element.attributes
+        ws_url, kid = attrs.get("cdp_ws_url"), attrs.get("cdp_kessel_id")
+        if attrs.get("backend") != "cdp" or not ws_url or not kid:
+            raise CdpError("Element has no CDP handle.")
+        if not _ID_RE.match(str(kid)):
+            raise CdpSecurityError("Invalid CDP element id.")
+        return str(ws_url), json.dumps(str(kid))
+
+    def verify_element_fresh(self, element: Element) -> tuple[bool, str]:
+        try:
+            ws_url, kid = self._element_ref(element)
+            with CdpWebSocket(ws_url, timeout=self.command_timeout) as ws:
+                state = self._eval(ws, f"{_VERIFY_JS}({kid})")
+        except (CdpError, OSError) as exc:
+            return False, f"CDP verification failed: {exc}"
+        if not isinstance(state, dict) or not state.get("found"):
+            return False, "element no longer present in the page"
+        if not state.get("visible", True):
+            return False, "element is no longer visible"
+        old, new = _norm(element.label), _norm(str(state.get("label", "")))
+        if old and new and old not in new and new not in old:
+            return False, f"element label changed from {element.label!r} to {state.get('label')!r}"
+        return True, ""
+
+    # -- actions ----------------------------------------------------------
+
+    @staticmethod
+    def _fail(action: str, code: str, message: str, delivery_mode: str) -> ActionResult:
+        return ActionResult(
+            ok=False, action=action, code=code, message=message, delivery_mode=delivery_mode, path="cdp"
+        )
+
+    def press(self, element: Element, *, delivery_mode: str = "background") -> ActionResult:
+        try:
+            ws_url, kid = self._element_ref(element)
+            with CdpWebSocket(ws_url, timeout=self.command_timeout) as ws:
+                pos = self._eval(ws, f"{_PRESS_JS}({kid})", user_gesture=True)
+                if not isinstance(pos, dict) or not pos.get("found"):
+                    return self._fail("press", "stale_element", "Element is no longer in the page.", delivery_mode)
+                if pos.get("disabled"):
+                    return self._fail("press", "disabled", "Element is disabled.", delivery_mode)
+                if float(pos.get("w", 0)) <= 0 or float(pos.get("h", 0)) <= 0:
+                    return self._fail("press", "not_visible", "Element has no visible area.", delivery_mode)
+                x, y = float(pos["x"]), float(pos["y"])
+        except (CdpError, OSError) as exc:
+            return self._fail("press", "cdp_error", str(exc), delivery_mode)
+        return ActionResult(
+            ok=True,
+            action="press",
+            message=f"Clicked {element.label or element.role!r} via CDP.",
+            effect="clicked",
+            delivery_mode=delivery_mode,
+            path="cdp",
+            data={"x": x, "y": y},
+        )
+
+    def fill(
+        self,
+        element: Element,
+        text: str,
+        *,
+        submit: bool = False,
+        delivery_mode: str = "background",
+    ) -> ActionResult:
+        try:
+            ws_url, kid = self._element_ref(element)
+            with CdpWebSocket(ws_url, timeout=self.command_timeout) as ws:
+                prep = self._eval(ws, f"{_FILL_JS}({kid})")
+                if not isinstance(prep, dict) or not prep.get("found"):
+                    return self._fail("fill", "stale_element", "Element is no longer in the page.", delivery_mode)
+                if not prep.get("editable"):
+                    return self._fail("fill", "not_editable", "Element is not a text field.", delivery_mode)
+                if text:
+                    ws.send_command("Input.insertText", {"text": text}, timeout=self.command_timeout)
+                # Read back before submitting: Enter may navigate or reset the field.
+                readback = self._eval(ws, f"{_READBACK_JS}({kid})")
+                if submit:
+                    key = {"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13,
+                           "nativeVirtualKeyCode": 13}
+                    ws.send_command("Input.dispatchKeyEvent", {**key, "type": "keyDown", "text": "\r"},
+                                    timeout=self.command_timeout)
+                    ws.send_command("Input.dispatchKeyEvent", {**key, "type": "keyUp"},
+                                    timeout=self.command_timeout)
+        except (CdpError, OSError) as exc:
+            return self._fail("fill", "cdp_error", str(exc), delivery_mode)
+        readback = readback if isinstance(readback, str) else None
+        verified = readback == text if readback is not None else None
+        return ActionResult(
+            ok=True,
+            action="fill",
+            message=f"Filled {element.label or element.role!r} via CDP.",
+            verified=verified,
+            effect="text_entered",
+            delivery_mode=delivery_mode,
+            path="cdp",
+            readback=readback,
+            data={"submitted": submit},
+        )

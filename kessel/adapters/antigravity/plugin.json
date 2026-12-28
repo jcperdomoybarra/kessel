@@ -1,0 +1,12 @@
+{
+  "name": "kessel",
+  "displayName": "Kessel Desktop Automation",
+  "version": "1.0.0",
+  "description": "Structured-first desktop automation for Linux: reads the native accessibility tree (AT-SPI2) with a visual fallback only when needed. Zero-daemon: the MCP server exits when idle.",
+  "repository": "https://github.com/jcperdomoybarra/kessel",
+  "suggestedPrompts": [
+    "Check my desktop environment with Kessel and list all open windows.",
+    "Inspect the focused window's controls without taking screenshots and tell me what I can click.",
+    "Pause or resume the music that is currently playing using MPRIS media control."
+  ]
+}
