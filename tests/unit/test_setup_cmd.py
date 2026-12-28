@@ -115,7 +115,7 @@ class McpMerge(unittest.TestCase):
         self.assertEqual(data["theme"], "dark")
         self.assertEqual(data["mcpServers"]["other"], {"command": "x"})
         self.assertEqual(data["mcpServers"]["kessel"]["command"], "kessel")
-        self.assertEqual(data["mcpServers"]["kessel"]["args"], ["serve-mcp"])
+        self.assertEqual(data["mcpServers"]["kessel"]["args"], ["serve-mcp", "--tools", "kessel_run,kessel_windows,kessel_media,kessel_doctor"])
 
     def test_opencode_shape(self):
         e = Env(self)
@@ -126,7 +126,7 @@ class McpMerge(unittest.TestCase):
         data = json.loads(cfg.read_text())
         self.assertEqual(data["model"], "m")
         self.assertIn("a", data["mcp"])
-        self.assertEqual(data["mcp"]["kessel"], {"type": "local", "command": ["kessel", "serve-mcp"], "enabled": True})
+        self.assertEqual(data["mcp"]["kessel"], {"type": "local", "command": ["kessel", "serve-mcp", "--tools", "kessel_run,kessel_windows,kessel_media,kessel_doctor"], "enabled": True})
 
     def test_new_opencode_config_gets_schema(self):
         e = Env(self)
@@ -138,7 +138,7 @@ class McpMerge(unittest.TestCase):
         e = Env(self)
         e.run(harness=["antigravity"])
         data = json.loads((e.home / ".gemini" / "config" / "mcp_config.json").read_text())
-        self.assertEqual(data, {"mcpServers": {"kessel": {"command": "kessel", "args": ["serve-mcp"]}}})
+        self.assertEqual(data, {"mcpServers": {"kessel": {"command": "kessel", "args": ["serve-mcp", "--tools", "kessel_run,kessel_windows,kessel_media,kessel_doctor"]}}})
 
     def test_codex_toml_block_keeps_user_config_and_parses(self):
         e = Env(self)
@@ -152,7 +152,7 @@ class McpMerge(unittest.TestCase):
         data = tomllib.loads(text)
         self.assertEqual(data["model"], "gpt")
         self.assertEqual(data["mcp_servers"]["other"], {"command": "y"})
-        self.assertEqual(data["mcp_servers"]["kessel"], {"command": "kessel", "args": ["serve-mcp"]})
+        self.assertEqual(data["mcp_servers"]["kessel"], {"command": "kessel", "args": ["serve-mcp", "--tools", "kessel_run,kessel_windows,kessel_media,kessel_doctor"]})
 
     def test_codex_hand_written_kessel_table_is_respected(self):
         e = Env(self)
@@ -172,7 +172,8 @@ class McpMerge(unittest.TestCase):
         text = cfg.read_text()
         self.assertTrue(text.startswith("model: x\n"))
         self.assertIn("mcp_servers:\n", text)
-        self.assertIn("  kessel:\n    command: kessel\n    args: [serve-mcp]\n", text)
+        self.assertIn('  kessel:\n    command: kessel\n    args: ["serve-mcp", "--tools", '
+                      '"kessel_run,kessel_windows,kessel_media,kessel_doctor"]\n', text)
 
     def test_hermes_inserts_into_existing_section(self):
         e = Env(self)

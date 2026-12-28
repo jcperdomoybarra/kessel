@@ -29,7 +29,9 @@ from typing import Any, TextIO
 
 HARNESSES = ("claude", "opencode", "codex", "antigravity", "hermes")
 SERVER_NAME = "kessel"
-SERVER_COMMAND = ["kessel", "serve-mcp"]
+# Lean surface: four tools keep the harness prompt small and the tool choice unambiguous for voice prompts.
+LEAN_TOOLS = "kessel_run,kessel_windows,kessel_media,kessel_doctor"
+SERVER_COMMAND = ["kessel", "serve-mcp", "--tools", LEAN_TOOLS]
 SKILL_SOURCE = Path(__file__).resolve().parents[1] / "adapters" / "antigravity" / "skills" / "kessel" / "SKILL.md"
 
 BASE_PACKAGES = ("python-gobject", "python-pillow", "python-numpy", "tesseract", "tesseract-data-eng")
@@ -256,7 +258,7 @@ def edit_yaml(path: Path, text: str | None, *, uninstall: bool) -> str | None:
                 indent = ln[:len(ln) - len(ln.lstrip())] or "  "
                 break
     block = (f"{indent}{MARK_BEGIN}\n{indent}{SERVER_NAME}:\n{indent}  command: {SERVER_COMMAND[0]}\n"
-             f"{indent}  args: [{', '.join(SERVER_COMMAND[1:])}]\n{indent}{MARK_END}\n")
+             f"{indent}  args: [{', '.join(json.dumps(a) for a in SERVER_COMMAND[1:])}]\n{indent}{MARK_END}\n")
     if managed:
         return None if managed.group(0) == block else _block_re().sub(lambda _m: block, text, count=1)
     if section:

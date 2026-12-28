@@ -1,14 +1,12 @@
 ---
 name: kessel
 description: >-
-  Structured-first desktop & real-browser automation on Linux (CDP for Chromium/Brave when enabled,
-  AT-SPI2 accessibility tree, local OCR, visual settle sensors, Engram UI memory, MTP batch
-  execution `kessel_run`, MPRIS media, and visual fallback only when needed). Use when the task
-  requires operating native desktop applications (CAD, slicers like OrcaSlicer, Electron, chats),
-  real on-screen browsers (Brave/Chromium), WebGL/WebGPU/3D web apps (e.g. SolidCraft), or
-  multi-app browser+desktop workflows (downloads, file pickers, opening exported files). NEVER use
-  headless `browser_exec` for WebGL/WebGPU/3D CAD web apps or browser+desktop file workflows — use
-  `kessel_run` instead.
+  Control Linux desktop apps, windows, and real on-screen browsers (Brave/Chromium) via Kessel
+  (`kessel_run`, `kessel_media`, `kessel_windows`). ALWAYS use for any visible desktop or GUI request —
+  opening/closing apps (calculator, editor, notes, files, slicers, Electron/Qt/GTK apps), clicking
+  buttons, filling forms, typing text, browsing real web pages on screen, or checking/pausing/playing
+  music/video (MPRIS). Prefer `kessel_run` over bash workarounds or headless browsers whenever the user
+  wants action on the visible desktop.
 ---
 
 # Kessel — universal desktop automation skill (MTP + Engram + Local OCR)
