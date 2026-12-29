@@ -70,13 +70,13 @@ Modern agents already ship capable built-in computer-use tools. Kessel's niche i
 
 Measured live on Omarchy / Hyprland with **Claude Sonnet 5.6** driving Kessel MCP directly (zero terminal/shell shortcuts, **4/4 PASS**):
 
-| Task | Kessel execution | Total wall-clock (incl. LLM) | Tool calls | Tokens |
-|---|---:|---:|---:|---:|
-| Calculator (`42 × 7`) | `4.6 s` | `17.8 s` | `4` | `64.8k` |
-| 3 Webs → Wikipedia → `omawrite` (CDP) | `14.8 s` | `49.4 s` | `11` | `268.9k` |
-| Multi-window (`omacalc` + `omawrite`) | `25.2 s` | `63.7 s` | `11` | `295.4k` |
-| OrcaSlicer 3D (`3DBenchy` + slice) | `35.9 s` | `66.2 s` | `9` | `255.4k` |
-| **Overall mean** | **`20.1 s`** | **`49.3 s`** | **`8.8`** | **`221.1k`** |
+| Task | Kessel execution | Total wall-clock (incl. LLM) | Tool calls |
+|---|---:|---:|---:|
+| Calculator (`42 × 7`) | `4.6 s` | `17.8 s` | `4` |
+| 3 Webs → Wikipedia → `omawrite` (CDP) | `14.8 s` | `49.4 s` | `11` |
+| Multi-window (`omacalc` + `omawrite`) | `25.2 s` | `63.7 s` | `11` |
+| OrcaSlicer 3D (`3DBenchy` + slice) | `35.9 s` | `66.2 s` | `9` |
+| **Overall mean** | **`20.1 s`** | **`49.3 s`** | **`8.8`** |
 
 ## Quick Start
 

@@ -50,7 +50,7 @@
 
   <!-- Row 1: Calculator (4.6s Kessel / 17.8s total) -->
   <text class="label" x="36" y="130">Calculator</text>
-  <text class="sub" x="36" y="145">42 × 7 · 4 calls · 65k tok</text>
+  <text class="sub" x="36" y="145">42 × 7 · 4 calls</text>
   <rect class="kessel" x="190" y="118" width="18" height="22" rx="3"/>
   <rect class="llm" x="208" y="118" width="53" height="22" rx="3"/>
   <text class="val-k" x="268" y="133">4.6s</text>
@@ -85,7 +85,7 @@
 
   <!-- Row 5: Overall mean (20.1s Kessel / 49.3s total) -->
   <text class="label" x="36" y="349">Overall Mean</text>
-  <text class="sub" x="36" y="364">8.8 calls · 221k tok</text>
+  <text class="sub" x="36" y="364">8.8 calls avg · 4/4 PASS</text>
   <rect class="kessel" x="190" y="338" width="80" height="24" rx="3"/>
   <rect class="llm" x="270" y="338" width="117" height="24" rx="3"/>
   <text class="val-k" x="394" y="354">20.1s</text>
