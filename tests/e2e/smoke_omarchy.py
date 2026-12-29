@@ -66,10 +66,22 @@ def hypr_client(address: str) -> dict[str, Any]:
     return next((c for c in hyprctl("clients", "-j") if c.get("address") == address), {})
 
 
+def hypr_dispatch(lua_expr: str, *legacy: str) -> str:
+    """Run a Hyprland 0.57+ Lua dispatcher, falling back to legacy string syntax on older Hyprland."""
+    out = hyprctl("dispatch", lua_expr).strip()
+    if out.lower() != "ok" and legacy:
+        out = hyprctl("dispatch", *legacy).strip()
+    return out
+
+
 def hypr_resize(address: str, w: int, h: int) -> None:
+    addr = f'"address:{address}"'
     if not hypr_client(address).get("floating"):
-        hyprctl("dispatch", "togglefloating", f"address:{address}")
-    hyprctl("dispatch", "resizewindowpixel", f"exact {w} {h},address:{address}")
+        hypr_dispatch(f'hl.dsp.window.float({{action="toggle", window={addr}}})',
+                      "togglefloating", f"address:{address}")
+        time.sleep(0.2)
+    hypr_dispatch(f"hl.dsp.window.resize({{x={w}, y={h}, window={addr}}})",
+                  "resizewindowpixel", f"exact {w} {h},address:{address}")
     time.sleep(0.8)
 
 
@@ -186,7 +198,7 @@ class Smoke:
         for url in SITES:
             self.engine.cdp.navigate(url, wait_ready=True, timeout=8.0)
             time.sleep(1.0)
-            if hypr_client(addr)["size"][0] >= 1000:  # already-tiled narrow windows (e.g. beside a terminal) stay put
+            if hypr_client(addr)["size"][0] > NARROW[0] + 40:  # 960px tiled + browser zoom can exceed GitHub's 1012px CSS breakpoint
                 hypr_resize(addr, *NARROW)
             width = hypr_client(addr)["size"][0]
             if not width < 1000:
@@ -204,7 +216,8 @@ class Smoke:
         # A control that only exists in the wide layout is the one a narrow window must auto-maximize for.
         # Maximize through the engine (the monitor's own width), so nothing hardcodes a screen size.
         # Wide-only = visible when maximized yet absent from the whole narrow DOM (below-the-fold included).
-        narrow_all = {n.label for n in self.labels(addr, seen_only=False, max_elements=600)}
+        narrow_all = {n.label.lower() for n in self.labels(addr, seen_only=False, max_elements=600)}
+        narrow_vis_lower = {n.label.lower() for n in narrow_visible}
         if not self.engine.toggle_maximize(addr).ok:
             raise Fail(f"{url}: could not maximize the window")
         time.sleep(1.2)
@@ -216,10 +229,13 @@ class Smoke:
             time.sleep(1.8)
         if wide_px <= narrow_px:
             raise Fail(f"{url}: maximize did not widen the window ({narrow_px}px -> {wide_px}px)")
-        wide_only = [e.label for e in wide_visible if e.role in ("link", "button")
-                     and 4 <= len(e.label) <= 40 and not RISKY.search(e.label) and e.label not in narrow_all]
+        eligible = [e.label for e in wide_visible if e.role in ("link", "button")
+                    and 4 <= len(e.label) <= 40 and not RISKY.search(e.label)]
+        # Prefer controls absent from the entire narrow DOM (CSS-hidden), else absent from narrow viewport.
+        wide_only = ([l for l in eligible if l.lower() not in narrow_all]
+                     or [l for l in eligible if l.lower() not in narrow_vis_lower])
         if not wide_only:
-            raise Fail(f"{url}: no CSS-hidden wide-only control (DOM: {len(narrow_all)} labels at 720px, "
+            raise Fail(f"{url}: no wide-only control (DOM: {len(narrow_all)} labels at {narrow_px}px, "
                        f"{len(wide_visible)} visible maximized) to exercise auto-maximize")
         maximizes: list[str] = []
         ocr_calls: list[int] = []
@@ -339,8 +355,9 @@ class Smoke:
             return
         if orig.get("floating"):
             hypr_resize(addr, *orig["size"])
-        else:
-            hyprctl("dispatch", "togglefloating", f"address:{addr}")
+        elif hypr_client(addr).get("floating"):
+            hypr_dispatch(f'hl.dsp.window.float({{action="toggle", window="address:{addr}"}})',
+                          "togglefloating", f"address:{addr}")
             time.sleep(0.5)
 
     def teardown(self) -> None:

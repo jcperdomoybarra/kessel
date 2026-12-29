@@ -1804,7 +1804,10 @@ class MtpRunner:
         """
         ctx, wid = self.ctx, self.ctx.window_id
         win = ctx.window
-        width = ctx.size[0] if ctx.size else (int(win.rect.w) if (win and win.rect) else 0)
+        # Prefer compositor window width over ctx.size[0]: on CDP, snap.width is CSS viewport pixels which can
+        # exceed NARROW_WINDOW_MAX_WIDTH on a 960px tiled window with browser zoom < 100% (e.g. 1060 CSS px).
+        width = (int(win.rect.w) if (win and win.rect and win.rect.w)
+                 else (ctx.size[0] if ctx.size else 0))
         if (ctx.auto_maximized_window_id is not None or wid is None or not 0 < width < NARROW_WINDOW_MAX_WIDTH
                 or self.engine.blocking_modal(wid) is not None
                 or not callable(getattr(self.engine, "toggle_maximize", None))

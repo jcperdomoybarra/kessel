@@ -375,6 +375,39 @@ class RunnerCdpTests(unittest.TestCase):
         self.assertIn("Welcome back", out["screen_text"])
         self.assertIn("welcome back", runner._screen_corpus())
 
+    def test_narrow_window_auto_maximizes_even_when_zoomed_css_width_exceeds_1000(self):
+        """A 960px tiled window with browser zoom < 100% reports snap.width > 1000 CSS px; auto-maximize must
+        judge narrowness from the compositor window width (win.rect.w), not CSS pixels."""
+        cdp = make_cdp(pages=[["Menu"], ["Menu", "Products"]])
+        runner, driver = make_runner(cdp, perception=RecordingPerception())
+        # Narrow compositor window (960px), but zoomed CDP snapshot reports 1060 CSS px.
+        narrow = Window("0xb1", 10, "brave-browser", "GitHub", rect=Rect(0, 0, 960, 1056))
+        wide = Window("0xb1", 10, "brave-browser", "GitHub", rect=Rect(0, 0, 1920, 1056))
+        state = {"wide": False, "toggles": 0}
+        driver.windows = [narrow]
+        driver.resolve_window = lambda q=None: wide if state["wide"] else narrow
+
+        def toggle_max(wid):
+            state["wide"] = not state["wide"]
+            state["toggles"] += 1
+            driver.windows = [wide if state["wide"] else narrow]
+            return ActionResult(ok=True, action="toggle_maximize")
+
+        driver.toggle_maximize = toggle_max
+        orig_inspect = cdp.inspect_window.side_effect
+
+        def zoomed_inspect(win, **kw):
+            snap = orig_inspect(win, **kw)
+            snap.width = 1920 if state["wide"] else 1060
+            return snap
+
+        cdp.inspect_window.side_effect = zoomed_inspect
+        out = runner.run([{"op": "focus", "window": "0xb1"},
+                          {"op": "click_text", "match": "Products", "delivery_mode": "background"}])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(state["toggles"], 2)  # maximized for click, restored in finally
+        cdp.press.assert_called_once()
+
 
 # -- CLI -----------------------------------------------------------------------------
 
