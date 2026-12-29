@@ -33,7 +33,7 @@ from kessel.cli.stdio_server import _lines, load_driver
 from kessel.core.cdp import ENV_PINNED
 from kessel.core.engram import EngramStore
 from kessel.core.engine import KesselEngine
-from kessel.core.safety import RiskGuard
+from kessel.core.safety import RiskGuard, confirmation_token
 from kessel.core.types import ActionResult, Element, Snapshot, Window
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -83,6 +83,9 @@ _TOKEN = {"type": "string", "description": "Element token from kessel_inspect (r
 _SNAPSHOT_ID = {"type": "string", "description": "snapshot_id from kessel_inspect (default: the latest)."}
 _CONFIRMED = {"type": "boolean", "default": False,
               "description": "The user explicitly confirmed a risky action (post, send, delete, buy...)."}
+_CONFIRMATION_TOKEN = {"type": "string",
+                       "description": ("confirmation_token from the confirmation_required block; with confirmed=true "
+                                       "it aborts with target_changed if the window/target changed meanwhile.")}
 
 
 def _tool(name: str, description: str, properties: dict[str, Any] | None = None,
@@ -164,6 +167,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                    "clear": {"type": "boolean", "description": "For type: select all + delete first."},
                                    "remember_as": {"type": "string", "description": "For click_text: Engram anchor key."},
                                    "confirmed": {"type": "boolean"},
+                                   "confirmation_token": _CONFIRMATION_TOKEN,
+                                   "optional": {"type": "boolean",
+                                                "description": ("Skip this step (ok, skipped=true) instead of stopping the "
+                                                                "batch if it is not found / times out. Never skips a "
+                                                                "RiskGuard block. Default false.")},
                                    "delivery_mode": {"type": "string", "enum": ["background", "foreground"]},
                                    "include_image": {"type": "boolean",
                                                      "description": "Attach a PNG for this read_screen only (default false). Set true ONLY to inspect non-text visuals (colors, layout, 3D preview) that text/OCR cannot show: {'op': 'read_screen', 'include_image': true}."},
@@ -212,22 +220,23 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
            "annotate_som": {"type": "boolean", "default": False, "description": "Draw numbered control labels."}}),
     _tool("kessel_press", "Activate a control from kessel_inspect (button, link, checkbox...).",
           {"index": _INDEX, "token": _TOKEN, "snapshot_id": _SNAPSHOT_ID, "confirmed": _CONFIRMED,
-           "delivery_mode": _DELIVERY, "capture_after": _CAPTURE_AFTER, "wait_ms": _WAIT_MS},
+           "confirmation_token": _CONFIRMATION_TOKEN, "delivery_mode": _DELIVERY, "capture_after": _CAPTURE_AFTER, "wait_ms": _WAIT_MS},
           ("index",)),
     _tool("kessel_fill", "Write text into a field from kessel_inspect, verified by read-back.",
           {"index": _INDEX, "text": {"type": "string"}, "token": _TOKEN, "snapshot_id": _SNAPSHOT_ID,
            "submit": {"type": "boolean", "default": False, "description": "Press Enter after writing."},
-           "confirmed": _CONFIRMED, "delivery_mode": _DELIVERY,
+           "confirmed": _CONFIRMED, "confirmation_token": _CONFIRMATION_TOKEN, "delivery_mode": _DELIVERY,
            "capture_after": _CAPTURE_AFTER, "wait_ms": _WAIT_MS},
           ("index", "text")),
     _tool("kessel_keys", "Send a key combo such as 'ctrl+l' (real keystrokes: foreground only).",
-          {"combo": {"type": "string"}, "window": _WINDOW, "confirmed": _CONFIRMED, "delivery_mode": _DELIVERY,
+          {"combo": {"type": "string"}, "window": _WINDOW, "confirmed": _CONFIRMED,
+           "confirmation_token": _CONFIRMATION_TOKEN, "delivery_mode": _DELIVERY,
            "capture_after": _CAPTURE_AFTER, "wait_ms": _WAIT_MS}, ("combo",)),
     _tool("kessel_type", "Type text as real keystrokes into the focused control (foreground only).",
           {"text": {"type": "string"},
            "submit": {"type": "boolean", "default": False, "description": "Press Enter after typing."},
-           "window": _WINDOW, "confirmed": _CONFIRMED, "delivery_mode": _DELIVERY,
-           "capture_after": _CAPTURE_AFTER, "wait_ms": _WAIT_MS}, ("text",)),
+           "window": _WINDOW, "confirmed": _CONFIRMED, "confirmation_token": _CONFIRMATION_TOKEN,
+           "delivery_mode": _DELIVERY, "capture_after": _CAPTURE_AFTER, "wait_ms": _WAIT_MS}, ("text",)),
     _tool("kessel_click_xy",
           ("Click at a point (foreground only). Optionally type text, press Enter (submit=true), and/or "
            "return a fresh screenshot (capture_after=true) in one round-trip."),
@@ -783,16 +792,36 @@ class McpServer:
         out["content"].append({"type": "image", "data": snap.image_b64, "mimeType": snap.image_mime or "image/png"})
         return out
 
+    def _identity_token(self, op: str, args: dict[str, Any]) -> str:
+        win = self.engine.resolve_window(args.get("window"))
+        target = {"press": f"[{args.get('index')}]", "fill": f"[{args.get('index')}]",
+                  "keys": args.get("combo")}.get(op) or ""
+        return confirmation_token(win.id if win else None, win.title if win else "", f"{op}:{target}")
+
+    def _confirmable(self, op: str, args: dict[str, Any], send: Callable[[], ActionResult]) -> ActionResult:
+        """Run ``send``; echo a confirmation_token on a RiskGuard block, and honor one given back."""
+        given = args.get("confirmation_token")
+        if args.get("confirmed") and given and self._identity_token(op, args) != given:
+            return ActionResult(False, op, code="target_changed", delivery_mode=args["delivery_mode"], message=(
+                "The window or target changed since confirmation was requested; nothing was done. "
+                "Read the screen and ask the user again."))
+        res = send()
+        if res.code == "confirmation_required":
+            tok = self._identity_token(op, args)
+            res = replace(res, message=f"{res.message} Retry with confirmed=true and confirmation_token='{tok}'.",
+                          data={**res.data, "confirmation_token": tok})
+        return res
+
     def _press(self, args: dict[str, Any]) -> dict[str, Any]:
-        res = self.engine.press(
+        res = self._confirmable("press", args, lambda: self.engine.press(
             args["index"], token=args.get("token"), snapshot_id=args.get("snapshot_id"),
-            confirmed=args["confirmed"], delivery_mode=args["delivery_mode"])
+            confirmed=args["confirmed"], delivery_mode=args["delivery_mode"]))
         return self._finish_action(res, args)
 
     def _fill(self, args: dict[str, Any]) -> dict[str, Any]:
-        res = self.engine.fill(
+        res = self._confirmable("fill", args, lambda: self.engine.fill(
             args["index"], args["text"], token=args.get("token"), snapshot_id=args.get("snapshot_id"),
-            submit=args["submit"], confirmed=args["confirmed"], delivery_mode=args["delivery_mode"])
+            submit=args["submit"], confirmed=args["confirmed"], delivery_mode=args["delivery_mode"]))
         return self._finish_action(res, args)
 
     def _focus_first(self, args: dict[str, Any]) -> ActionResult | None:
@@ -802,14 +831,15 @@ class McpServer:
         res = self.engine.focus_window(args["window"])
         return None if res.ok else res
 
-    def _raw_input(self, args: dict[str, Any], send: Callable[[], ActionResult]) -> dict[str, Any]:
+    def _raw_input(self, args: dict[str, Any], send: Callable[[], ActionResult],
+                   op: str | None = None) -> dict[str, Any]:
         if err := self._focus_first(args):
             return _action(err)
-        return self._finish_action(send(), args)
+        return self._finish_action(self._confirmable(op, args, send) if op else send(), args)
 
     def _keys(self, args: dict[str, Any]) -> dict[str, Any]:
         return self._raw_input(args, lambda: self.engine.keys(
-            args["combo"], delivery_mode=args["delivery_mode"], confirmed=args["confirmed"]))
+            args["combo"], delivery_mode=args["delivery_mode"], confirmed=args["confirmed"]), "keys")
 
     def _type(self, args: dict[str, Any]) -> dict[str, Any]:
         def run() -> ActionResult:
@@ -826,7 +856,7 @@ class McpServer:
                     return replace(sub, message=f"The text was typed. {sub.message}")
                 res = replace(res, message=f"{res.message} + Return".strip())
             return replace(res, message=f"{res.message.rstrip('.') if warning else res.message}{warning}")
-        return self._raw_input(args, run)
+        return self._raw_input(args, run, "type")
 
     def _point(self, action: str, x: float, y: float, coord_space: str,
                delivery_mode: str) -> tuple[tuple[float, float] | None, dict[str, Any] | None]:

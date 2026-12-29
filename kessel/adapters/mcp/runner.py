@@ -43,7 +43,7 @@ from kessel.adapters.mcp.launch import (find_secret_prompt, is_secret_prompt, no
 from kessel.core import cdp as cdp_mod
 from kessel.core import textmatch
 from kessel.core.engine import KesselEngine
-from kessel.core.safety import StaleElementError, is_answer, judged_by_screen
+from kessel.core.safety import StaleElementError, confirmation_token, is_answer, judged_by_screen
 from kessel.core.textmatch import normalize_text
 from kessel.core.types import ActionResult, Element, Rect, Snapshot, Window
 
@@ -111,17 +111,19 @@ OPS: dict[str, dict[str, tuple[Any, Any]]] = {
     "read_screen": {"window": (_WIN, None), "mode": (str, "auto"), "include_image": (bool, False),
                     "max_elements": (int, 200)},
     "click_text": {"match": (str, _REQ), "window": (_WIN, None), "delivery_mode": (str, "foreground"),
-                   "remember_as": (str, None), "confirmed": (bool, False), "button": (str, "left"),
+                   "remember_as": (str, None), "confirmed": (bool, False), "confirmation_token": (str, None), "button": (str, "left"),
                    "click_count": (int, 1), "nth": (int, None)},
     "click_xy": {"x": (_NUM, _REQ), "y": (_NUM, _REQ), "button": (str, "left"), "click_count": (int, 1),
                  "coord_space": (str, "relative"), "delivery_mode": (str, "foreground"), "window": (_WIN, None)},
     "press": {"index": (int, _REQ), "token": (str, None), "snapshot_id": (str, None),
-              "confirmed": (bool, False), "delivery_mode": (str, "background")},
+              "confirmed": (bool, False), "confirmation_token": (str, None), "delivery_mode": (str, "background")},
     "fill": {"index": (int, _REQ), "text": (str, _REQ), "token": (str, None), "snapshot_id": (str, None),
-             "submit": (bool, False), "confirmed": (bool, False), "delivery_mode": (str, "background")},
+             "submit": (bool, False), "confirmed": (bool, False), "confirmation_token": (str, None),
+             "delivery_mode": (str, "background")},
     "type": {"text": (str, _REQ), "submit": (bool, False), "clear": (bool, False),
-             "confirmed": (bool, False), "delivery_mode": (str, "foreground"), "window": (_WIN, None)},
-    "keys": {"combo": (str, _REQ), "confirmed": (bool, False), "delivery_mode": (str, "foreground"),
+             "confirmed": (bool, False), "confirmation_token": (str, None), "delivery_mode": (str, "foreground"),
+             "window": (_WIN, None)},
+    "keys": {"combo": (str, _REQ), "confirmed": (bool, False), "confirmation_token": (str, None), "delivery_mode": (str, "foreground"),
              "window": (_WIN, None)},
     "scroll": {"direction": (str, _REQ), "amount": (int, 3), "x": (_NUM, None), "y": (_NUM, None),
                "coord_space": (str, "relative"), "delivery_mode": (str, "foreground"), "window": (_WIN, None)},
@@ -133,6 +135,8 @@ OPS: dict[str, dict[str, tuple[Any, Any]]] = {
                   "poll_ms": (int, 400), "mode": (str, "auto"), "window": (_WIN, None)},
     "wait_window": {"app": (str, None), "title": (str, None), "timeout_s": (_NUM, 10.0), "focus": (bool, True)},
 }
+for _spec in OPS.values():  # any step may be declared optional: a recoverable failure is skipped
+    _spec["optional"] = (bool, False)
 ENUMS = {
     "mode": ("auto", "structured", "ocr", "vision"),
     "delivery_mode": ("background", "foreground"),
@@ -143,7 +147,10 @@ ENUMS = {
 NON_EMPTY = {"launch": "app", "open_url": "url", "focus": "window", "click_text": "match", "keys": "combo",
              "assert_text": "contains"}
 # Codes that always halt the batch, even with stop_on_error=False.
-HALTING_CODES = frozenset({"confirmation_required", "password_prompt_open"})
+HALTING_CODES = frozenset({"confirmation_required", "password_prompt_open", "target_changed"})
+# Failures an ``optional`` step may skip: the thing was simply not there / did not happen. Safety blocks never are.
+SKIPPABLE_CODES = frozenset({"text_not_found", "not_found", "wait_text_timeout", "wait_window_timeout",
+                             "window_timeout", "ambiguous_match", "assertion_failed", "window_not_found"})
 
 
 class Perception(Protocol):
@@ -170,9 +177,10 @@ class Engram(Protocol):
 class StepError(Exception):
     """A step failed cleanly; ``code`` is machine-readable (``text_not_found``, ``assertion_failed``...)."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.details = details or {}
 
 
 # -- pure helpers ------------------------------------------------------------------
@@ -453,6 +461,8 @@ def validate_steps(steps: Any) -> list[dict[str, Any]]:
             raise ValueError(f"step {i} ({op}): unknown argument(s) {unknown}.")
         for key, (types, default) in spec.items():
             if key not in args:
+                if key == "optional":  # absent == False; keeps validated steps byte-identical for old programs
+                    continue
                 if default is _REQ:
                     raise ValueError(f"step {i} ({op}): missing required argument '{key}'.")
                 args[key] = default
@@ -638,6 +648,7 @@ class MtpRunner:
                         self.ctx.read_follows = _read_follows(program, i)
                     if step["op"] not in ("read_screen", "assert_text"):
                         self.ctx.unread_input = None
+                    self._verify_confirmation(step)
                     entry["message"] = self._handlers[step["op"]](step)
                     completed += 1
                     if step["op"] in INPUT_OPS:
@@ -646,7 +657,13 @@ class MtpRunner:
                     elif step["op"] in ("wait_ready", "wait_settled", "wait_window", "wait_text"):
                         self.ctx.dialog_pending = False  # already waited
                 except StepError as e:
-                    entry.update(ok=False, code=e.code, message=str(e))
+                    if step.get("optional") and e.code in SKIPPABLE_CODES:
+                        entry.update(skipped=True, skip_reason=e.code, message=f"skipped (optional): {e}")
+                        completed += 1
+                    else:
+                        entry.update(ok=False, code=e.code, message=str(e))
+                        if e.code == "confirmation_required":
+                            self._add_confirmation_token(step, entry)
                 except Exception as e:  # a driver/perception bug stops the batch instead of killing the session
                     entry.update(ok=False, code="internal_error", message=f"{type(e).__name__}: {e}")
                 entry["elapsed_ms"] = self._ms(ts)
@@ -1550,6 +1567,35 @@ class MtpRunner:
         note += self._catch_up()
         return self._read(a["mode"], include_image=a["include_image"], max_elements=a["max_elements"],
                           fill_gaps=True) + note
+
+    def _identity_token(self, step: dict[str, Any]) -> str:
+        """Fingerprint of the live window + target a confirmation is about."""
+        query = step.get("window")
+        win = self.engine.resolve_window(query if query is not None else self.ctx.window_id)
+        if win is None and query is None:
+            win = self.ctx.window or self.engine.resolve_window(None)
+        op = step["op"]
+        target = {"click_text": step.get("match"), "keys": step.get("combo"),
+                  "press": f"[{step.get('index')}]", "fill": f"[{step.get('index')}]"}.get(op) or ""
+        return confirmation_token(win.id if win else None, win.title if win else "", f"{op}:{target}")
+
+    def _add_confirmation_token(self, step: dict[str, Any], entry: dict[str, Any]) -> None:
+        try:
+            tok = self._identity_token(step)
+        except Exception:  # the token is an aid: the block itself stands without it
+            return
+        entry["confirmation_token"] = tok
+        entry["message"] += f" Retry with confirmed=true and confirmation_token='{tok}'."
+
+    def _verify_confirmation(self, step: dict[str, Any]) -> None:
+        """A confirmation given for one window/target must not authorize another (tab switched while asking)."""
+        given = step.get("confirmation_token")
+        if not (step.get("confirmed") and given):  # legacy callers: confirmed alone keeps working
+            return
+        if self._identity_token(step) != given:
+            raise StepError("target_changed", (
+                "The window or target changed since confirmation was requested; nothing was done. "
+                "Read the screen and ask the user again."))
 
     def _risk_check(self, label: str, confirmed: bool, *, found: bool = False) -> None:
         """``found``: the label was read in the bound window, so where it sits counts too (see RiskGuard)."""

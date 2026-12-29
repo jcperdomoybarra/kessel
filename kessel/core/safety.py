@@ -7,7 +7,7 @@ import re
 import unicodedata
 import uuid
 from collections import OrderedDict
-from typing import Callable, Iterable, Literal
+from typing import Any, Callable, Iterable, Literal
 
 from .types import Element, Snapshot
 
@@ -307,6 +307,16 @@ class RiskGuard:
                 "Ask the user and retry with confirmed=True."
             )
         return True, ""
+
+
+def confirmation_token(window_id: Any, title: str, target: str) -> str:
+    """Short deterministic fingerprint of what a confirmation approved: the window, its title/URL and the target.
+
+    Echoed back with ``confirmed=true`` so a retry fails with ``target_changed`` if the window moved on meanwhile.
+    """
+    parts = ("" if window_id is None else str(window_id), " ".join((title or "").lower().split()),
+             " ".join((target or "").lower().split()))
+    return hashlib.blake2b("\x1f".join(parts).encode("utf-8"), digest_size=6).hexdigest()
 
 
 def check_input_fence(fence: Callable[[], None] | None) -> None:
