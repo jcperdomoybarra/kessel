@@ -111,7 +111,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
            "or open_url (web); no kessel_windows/kessel_doctor first. Close what you opened with "
            "{'op':'close'} (closes the pinned window, or window=<id/app>; a Save/Discard prompt is returned "
            "for you to answer); never pkill. "
-           "return_image defaults to 'on_failure' (PNG only on failure): keep it."),
+           "return_image defaults to 'on_failure' (0 PNG tokens on success, auto-attaches PNG if a step fails): "
+           "OMIT return_image on turn 1 and routine steps. read_screen already returns structured controls + "
+           "local OCR text with coordinates; NEVER pass return_image='always' unless a prior text read lacked "
+           "visual info (colors, layout, 3D preview)."),
           {"steps": {"type": "array",
                      "description": ("Ordered list of flat step objects. Examples: "
                                      "{'op':'launch','app':'orca-slicer','args':['/path/a.stl'],'wait_ready':true}, "
@@ -126,7 +129,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                      "{'op':'wait_text','contains':'Done','timeout_s':30}, "
                                      "{'op':'wait_window','title':'Save As'}, "
                                      "{'op':'close'}, "
-                                     "{'op':'read_screen'}."),
+                                     "{'op':'read_screen'} (structured controls + local OCR text with coords, 0 PNG tokens)."),
                      "items": {"type": "object",
                                "properties": {
                                    "op": {"type": "string", "enum": sorted(MTP_OPS)},
@@ -163,12 +166,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                    "remember_as": {"type": "string", "description": "For click_text: Engram anchor key."},
                                    "confirmed": {"type": "boolean"},
                                    "delivery_mode": {"type": "string", "enum": ["background", "foreground"]},
-                                   "include_image": {"type": "boolean"},
+                                   "include_image": {"type": "boolean",
+                                                     "description": "Attach PNG for this read_screen only (default false). Leave false unless text/OCR is insufficient."},
                                },
                                "required": ["op"]}},
            "window": _WINDOW,
            "return_image": {"type": "string", "enum": list(RETURN_IMAGE_MODES), "default": "on_failure",
-                            "description": "Attach PNG: 'on_failure' (default, 0 PNG tokens on OCR success), 'always', or 'never'."},
+                            "description": "OMIT on normal calls (default 'on_failure': 0 PNG tokens on success, auto-attaches PNG on failure). Never set 'always' on turn 1; use 'always' ONLY if a prior read_screen text/OCR output lacked visual info (colors, layout, 3D view)."},
            "stop_on_error": {"type": "boolean", "default": True,
                              "description": "Stop at the first failed step/assertion (default true)."},
            "maximize_temporarily": {"type": "boolean", "default": False,
