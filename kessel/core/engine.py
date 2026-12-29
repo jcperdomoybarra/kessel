@@ -212,10 +212,14 @@ class KesselEngine:
         found = self._read_dialog(window)
         return found[2] if found else []
 
-    def page_texts(self, window: Window) -> list[str]:
-        """The visible text of a web page in ``window`` that its controls do not carry."""
+    def page_texts(self, window: Window, *, thorough: bool = False) -> list[str]:
+        """The visible text of a web page in ``window`` that its controls do not carry. CDP answers when it
+        can; ``thorough`` adds the driver's text too (it sees cross-origin frames), for the risk checks."""
+        texts = self.cdp.page_texts(window) or []
+        if texts and not thorough:
+            return texts
         fn = getattr(self.driver, "page_texts", None)
-        return fn(window) if callable(fn) else []
+        return [*texts, *(fn(window) if callable(fn) else [])]
 
     def activation_gate(
         self, action: str, what: str, key: str, window: Window | None, delivery_mode: str, **how: bool
@@ -342,7 +346,7 @@ class KesselEngine:
         )
         # a web page's question is not among its controls either; asked second, so that it can only add a refusal
         if allowed and not confirmed and window and judged_by_screen(element.label) and (
-                page := self.page_texts(window)):
+                page := self.page_texts(window, thorough=True)):
             allowed, reason = self.risk_guard.check(
                 element, action=action, submit=submit, dialog=dialog, screen=[*screen, *page])
         if not allowed:

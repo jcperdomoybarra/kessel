@@ -6,8 +6,11 @@ import threading
 import time
 import unittest
 
+from unittest import mock
+
 from kessel import perception as real_perception
-from kessel.adapters.mcp.runner import OPS
+from kessel.adapters.mcp.runner import OPS, TYPED_SMALL_SETTLE_S
+from kessel.core.types import Element
 from tests.unit.test_mtp_runner import SCREENS, T3_ID, FakePerception, OpaqueAppDriver, _screen_lines, make_runner
 
 
@@ -116,6 +119,160 @@ class StaleSpeculation(unittest.TestCase):
         self.assertIn("Eliminar", out["screen_text"])
         self.assertNotIn("Hola", out["screen_text"])
         self.assertIn(b"PNG:risky", perception.ocr_frames)
+
+
+
+
+class SettleAfterWaitText(Hooks):
+    """wait_settled lands on a frame that differs from the one wait_text OCRed."""
+
+    def __init__(self, driver, *, next_screen="home"):
+        super().__init__(driver)
+        self.next_screen = next_screen
+
+    def wait_visual_settled(self, grab_png, *, on_stable=None, **kw):
+        self.driver.screen = self.next_screen
+        png, info = super().wait_visual_settled(grab_png, on_stable=on_stable, **kw)
+        info["small_change"] = (60, 200, 14, 12)
+        return png, info
+
+
+class TypedTextDriver(OpaqueAppDriver):
+    def type_text(self, text, *, delivery_mode="background"):
+        res = super().type_text(text, delivery_mode=delivery_mode)
+        if text == "real time test by kessel":
+            self.screen = "answer"
+        return res
+
+
+class TypedSmallChangePerception(Hooks):
+    """Records the typed small-change limit and reports the settled small change."""
+
+    def __init__(self, driver):
+        super().__init__(driver)
+        self.small_limit = None
+
+    def wait_visual_settled(self, grab_png, *, on_stable=None, small_change_limit_s=None, **kw):
+        self.small_limit = small_change_limit_s
+        png, info = super().wait_visual_settled(grab_png, on_stable=on_stable, **kw)
+        info["small_change"] = (60, 200, 14, 12)
+        return png, info
+
+
+class WaitTextSettleReuse(unittest.TestCase):
+    def test_wait_text_then_small_change_settle_reuses_speculative_ocr(self):
+        driver = OpaqueAppDriver(screen="answer")
+        perception = SettleAfterWaitText(driver, next_screen="home")
+        out = make_runner(driver, perception=perception).run([
+            {"op": "focus", "window": T3_ID},
+            {"op": "wait_text", "contains": "Hola", "mode": "ocr"},
+            {"op": "wait_settled"},
+            {"op": "read_screen", "mode": "ocr"},
+        ])
+        self.assertTrue(out["ok"], out)
+        self.assertIn("small change", out["steps"][2]["message"])
+        self.assertEqual(driver.captures, perception.captures_at_settle)  # read reuses settled frame
+        self.assertEqual(perception.ocr_frames.count(b"PNG:home"), 1)  # speculative job served the read
+        self.assertIn("Ask anything", out["screen_text"])
+        self.assertNotIn(b"PNG:answer", perception.ocr_frames[1:])
+
+    def test_structured_wait_text_leaves_speculation_ready_for_following_ocr_read(self):
+        elements = [Element(i, "button", f"Control {i}") for i in range(6)]
+        elements.append(Element(6, "label", "Total estimation"))
+        driver = OpaqueAppDriver(screen="answer", elements=elements)
+        perception = SettleAfterWaitText(driver, next_screen="home")
+        out = make_runner(driver, perception=perception).run([
+            {"op": "focus", "window": T3_ID},
+            {"op": "wait_text", "contains": "Total estimation", "mode": "structured"},
+            {"op": "wait_settled"},
+            {"op": "read_screen", "mode": "ocr"},
+        ])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(perception.ocr_frames.count(b"PNG:home"), 1)
+        self.assertIn("Ask anything", out["screen_text"])
+        self.assertEqual(driver.captures, perception.captures_at_settle)
+
+
+class SmallChangeTyping(unittest.TestCase):
+    def test_type_then_wait_settled_uses_typed_limit_and_reuses_speculation(self):
+        driver = TypedTextDriver(screen="home")
+        perception = TypedSmallChangePerception(driver)
+        out = make_runner(driver, perception=perception).run([
+            {"op": "focus", "window": T3_ID},
+            {"op": "type", "text": "real time test by kessel"},
+            {"op": "wait_settled"},
+            {"op": "read_screen", "mode": "ocr"},
+        ])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(perception.small_limit, TYPED_SMALL_SETTLE_S)
+        self.assertIn("small change", out["steps"][2]["message"])
+        self.assertEqual(perception.ocr_frames.count(b"PNG:answer"), 1)
+        self.assertEqual(driver.captures, perception.captures_at_settle)
+        self.assertIn("Hola", out["screen_text"])
+
+    def test_small_change_settles_at_typed_limit_and_speculates(self):
+        frames = {"t": 0.0}
+
+        def clock():
+            return frames["t"]
+
+        def sleep(s):
+            frames["t"] += s
+
+        before, typed = b"before", b"typed"
+        seen = []
+
+        def diff(a, b):
+            if a["png"] == b["png"]:
+                return 0.0
+            if {a["png"], b["png"]} == {before, typed}:
+                return 0.1  # a small change: below change_threshold, still stable
+            return 9.0
+
+        def box(a, b):
+            return None if a["png"] == b["png"] else (60, 200, 14, 12)
+
+        with mock.patch.object(real_perception, "frame_fingerprint", lambda png: {"gray": None, "png": png}), \
+             mock.patch.object(real_perception, "frame_diff", diff), \
+             mock.patch.object(real_perception, "changed_box", box):
+            png, info = real_perception.wait_visual_settled(
+                lambda: typed, baseline_png=before, small_change_limit_s=TYPED_SMALL_SETTLE_S,
+                stable_ms=600, poll_ms=100, on_stable=seen.append,
+                sleep_fn=sleep, clock_fn=clock)
+        self.assertTrue(info["settled"], info)
+        self.assertEqual(png, typed)
+        self.assertEqual(info["small_change"], (60, 200, 14, 12))
+        self.assertLess(info["elapsed_s"], real_perception.SMALL_CHANGE_LIMIT_S)
+        self.assertLessEqual(info["elapsed_s"], TYPED_SMALL_SETTLE_S + 0.25)
+        self.assertEqual(seen, [typed])
+
+    def test_typed_limit_still_ignores_a_blinking_caret(self):
+        off, on = b"off", b"on"
+        frames = {"t": 0.0}
+
+        def clock():
+            return frames["t"]
+
+        def sleep(s):
+            frames["t"] += s
+
+        def diff(a, b):
+            return 0.0 if a["png"] == b["png"] else 0.1
+
+        def box(a, b):
+            return None if a["png"] == b["png"] else (300, 200, 9, 18)
+
+        def current():
+            return on if frames["t"] % 1.2 < 0.8 else off
+
+        with mock.patch.object(real_perception, "frame_fingerprint", lambda png: {"gray": None, "png": png}), \
+             mock.patch.object(real_perception, "frame_diff", diff), \
+             mock.patch.object(real_perception, "changed_box", box):
+            _, info = real_perception.wait_visual_settled(
+                current, baseline_png=off, small_change_limit_s=TYPED_SMALL_SETTLE_S,
+                stable_ms=600, poll_ms=100, sleep_fn=sleep, clock_fn=clock)
+        self.assertFalse(info["settled"], info)
+        self.assertTrue(info["no_change"], info)
 
 
 if __name__ == "__main__":

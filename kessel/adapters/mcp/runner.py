@@ -74,6 +74,7 @@ GAP_CELL = 8
 BIG_CONTROL_SHARE = 0.10  # a control this large explains its area only if the read carries its content
 GAP_REGIONS = 3  # blank areas looked past before giving up
 WAIT_OCR_EVERY_S = 1.0  # wait_text: how soon, and how often at most, a miss is checked by OCR
+WAIT_OCR_EVERY_CDP_S = 5.0  # the same where CDP reads the page: OCR only adds canvas / image text
 # An in-window "unsaved changes" prompt (Qt Quick, Electron, GTK sheets) is no separate window: its buttons are read.
 CLOSE_PROMPT_ROLES = ("dialog", "alert", "alertdialog", "alert dialog", "message dialog")
 CLOSE_PROMPT_DESTRUCTIVE = frozenset({
@@ -108,7 +109,9 @@ OPS: dict[str, dict[str, tuple[Any, Any]]] = {
                "wait_ready": (bool, True), "wait_seconds": (_NUM, 12.0), "settle_ms": (int, 800)},
     "open_url": {"url": (str, _REQ), "cdp": (bool, True), "wait_ready": (bool, True), "timeout_s": (_NUM, 12.0)},
     "focus": {"window": (_WIN, _REQ)},
+    "maximize": {"window": (_WIN, None), "restore": (bool, False)},
     "close": {"window": (_WIN, None), "wait_s": (_NUM, 3.0)},
+    # mode "text": the on-screen headings/paragraphs of a web page, no controls, OCR or PNG
     "read_screen": {"window": (_WIN, None), "mode": (str, "auto"), "include_image": (bool, False),
                     "max_elements": (int, 200)},
     "click_text": {"match": (str, _REQ), "window": (_WIN, None), "delivery_mode": (str, "foreground"),
@@ -139,7 +142,7 @@ OPS: dict[str, dict[str, tuple[Any, Any]]] = {
 for _spec in OPS.values():  # any step may be declared optional: a recoverable failure is skipped
     _spec["optional"] = (bool, False)
 ENUMS = {
-    "mode": ("auto", "structured", "ocr", "vision"),
+    "mode": ("auto", "structured", "ocr", "vision", "text"),
     "delivery_mode": ("background", "foreground"),
     "button": ("left", "right", "middle"),
     "coord_space": ("relative", "global"),
@@ -519,6 +522,18 @@ def _read_follows(program: list[dict[str, Any]], i: int) -> bool:
     return False
 
 
+def _read_mode_after(program: list[dict[str, Any]], i: int) -> str | None:
+    """Read mode of the step right after ``i`` when it is a read; ``None`` otherwise."""
+    if i + 1 >= len(program):
+        return None
+    nxt = program[i + 1]
+    if nxt["op"] == "read_screen":
+        return nxt.get("mode", "auto")
+    if nxt["op"] == "assert_text":
+        return "auto" if nxt.get("refresh", True) else None
+    return None
+
+
 # Past this, the structured read is long enough to OCR, meanwhile, the area the last read of the window needed
 READ_AHEAD_MIN_MS = 60
 
@@ -550,6 +565,7 @@ class _OcrAhead:
 
 
 FRESH_FRAME_MAX_S = 3.0  # how long a settled frame may stand in for a new capture
+TYPED_SMALL_SETTLE_S = 1.0  # a typed text change is the result once still for the hold (caret blink is shorter)
 OCR_SUMMARY_LINES = 40  # OCR lines echoed by a wait_text that matched via OCR
 
 
@@ -578,6 +594,8 @@ class RunContext:
     before_window: str | None = None
     settle_next: bool = False  # the current input step is followed by a wait_settled
     read_follows: bool = False  # the current input step is followed by a read
+    last_input_op: str | None = None  # last mutating UI step in this batch (e.g. type: expected small change)
+    next_read_mode: str | None = None  # read mode right after wait_settled (None: no read / unknown)
     unread_input: tuple[str, bytes] | None = None  # (window, screen before a key) until the app repaints
     last_image_b64: str | None = None
     last_image_mime: str | None = None
@@ -664,6 +682,9 @@ class MtpRunner:
                     if step["op"] in INPUT_OPS:
                         self.ctx.settle_next = _settle_follows(program, i)
                         self.ctx.read_follows = _read_follows(program, i)
+                        self.ctx.last_input_op = step["op"]
+                    if step["op"] == "wait_settled":
+                        self.ctx.next_read_mode = _read_mode_after(program, i)
                     if step["op"] not in ("read_screen", "assert_text"):
                         self.ctx.unread_input = None
                         self.ctx.fresh_png = None  # whatever this step does, the settled frame is no longer the screen
@@ -1082,12 +1103,16 @@ class MtpRunner:
 
     def _speculate_ocr(self, png: bytes) -> None:
         """OCR a settle candidate in the background. Cached under its own pixels' hash, so a frame that then
-        changed can never be answered with this text; at most one job runs at a time."""
+        changed can never be answered with this text. A new still candidate (e.g. the caret toggled) may
+        start its own job while an older frame's job is still running (at most two at once)."""
         fn = _hook(self.perception, "ocr_png", "ocr")
         key = self._ocr_key(png)
         ctx = self.ctx
         with ctx.ocr_lock:
-            if fn is None or key in ctx.ocr_cache or any(t.is_alive() for t in ctx.ocr_inflight.values()):
+            for old in [k for k, t in ctx.ocr_inflight.items() if not t.is_alive()]:
+                ctx.ocr_inflight.pop(old, None)
+            if (fn is None or key in ctx.ocr_cache or key in ctx.ocr_inflight
+                    or sum(t.is_alive() for t in ctx.ocr_inflight.values()) >= 2):
                 return
 
         def work() -> None:
@@ -1097,24 +1122,46 @@ class MtpRunner:
                                 res[1] if isinstance(res, tuple) and len(res) > 1 else None)
             except Exception:  # the read does its own OCR then
                 pass
+            finally:
+                with ctx.ocr_lock:
+                    if ctx.ocr_inflight.get(key) is threading.current_thread():
+                        ctx.ocr_inflight.pop(key, None)
 
         job = threading.Thread(target=work, daemon=True)
         with ctx.ocr_lock:
-            if key in ctx.ocr_cache or any(t.is_alive() for t in ctx.ocr_inflight.values()):
+            if (key in ctx.ocr_cache or key in ctx.ocr_inflight
+                    or sum(t.is_alive() for t in ctx.ocr_inflight.values()) >= 2):
                 return
             ctx.ocr_inflight[key] = job
             job.start()
 
-    def _can_speculate(self, fn: Callable[..., Any]) -> bool:
-        """Only where a read after the settle will OCR the whole window anyway: the last read did."""
-        ctx = self.ctx
-        if not (self._has_ocr() and (ctx.ocr_fresh or ctx.last_ocr_raw) and not ctx.ocr_partial):
-            return False
+    @staticmethod
+    def _supports_param(fn: Callable[..., Any], name: str) -> bool:
         try:
             params = inspect.signature(fn).parameters
         except (TypeError, ValueError):
             return False
-        return "on_stable" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    def _can_speculate(self, fn: Callable[..., Any]) -> bool:
+        """Only where a read after the settle will OCR the whole window anyway: an explicit OCR read, or an
+        automatic one whose last read was OCR (or a poor structured read). A wait_text that ended on a plain
+        structured match leaves no ``last_ocr_raw``; the following OCR read still deserves a head start."""
+        ctx = self.ctx
+        if not self._has_ocr() or not self._supports_param(fn, "on_stable"):
+            return False
+        mode = ctx.next_read_mode
+        if mode == "structured":
+            return False
+        explicit = mode in ("ocr", "vision")
+        if not explicit:
+            if ctx.ocr_partial:
+                return False
+            read_by_ocr = ctx.ocr_fresh or bool(ctx.last_ocr_raw)
+            auto_poor = mode == "auto" and ctx.last_snapshot is not None and _poor_read(ctx.last_snapshot)
+            if not (read_by_ocr or auto_poor):
+                return False
+        return True
 
     def _capture_or_none(self) -> bytes | None:
         try:
@@ -1399,8 +1446,25 @@ class MtpRunner:
         snap = self.ctx.last_snapshot
         return snap is not None and snap.mode == "cdp"
 
+    def _cdp_page_texts(self) -> list[str] | None:
+        """The pinned page's text through CDP, None where CDP cannot read it."""
+        return self.engine.cdp.page_texts(self.ctx.window) if self._cdp_active() else None
+
+    def _show_page_text(self, texts: list[str], include_image: bool) -> None:
+        win = self.ctx.window
+        head = f"window: {win.app} — {win.title} ({win.id})\nsource: page text (on screen)"
+        self.ctx.screen_text = "\n".join([head, *texts])
+        if include_image:
+            self._capture()
+        self.ctx.image_needed = include_image
+
     def _read(self, mode: str, *, include_image: bool = False, max_elements: int = 200,
               fill_gaps: bool = False) -> str:
+        if mode == "text":
+            if self.ctx.window and (texts := self.engine.page_texts(self.ctx.window)):
+                self._show_page_text(texts, include_image)
+                return f"text: {len(texts)} blocks"
+            mode = "auto"  # not a web page, or nothing readable in it
         app = self.ctx.app or ""
         has_ocr = self._has_ocr()
         if (mode == "auto" and has_ocr and app and not self._cdp_active()
@@ -1430,6 +1494,9 @@ class MtpRunner:
                 source = "cdp" if snap.mode == "cdp" else "structured"
                 note = f" ({snap.note})" if snap.note and not snap.note.startswith("cdp:") else ""
                 return f"{source}: {n} elements" + ("" if added is None else f" + ocr ({added} lines)") + note
+            if texts := self._cdp_page_texts():
+                self._show_page_text(texts, include_image)
+                return f"auto: 0 elements -> page text ({len(texts)} blocks)"
             n = self._read_visual(include_image=include_image)
             why = "0 accessible elements"
             if snap.note and not snap.note.startswith("no controls exposed"):
@@ -1660,6 +1727,34 @@ class MtpRunner:
         self._maybe_proactive_maximize()
         return f"focused {win.app} ({win.id}){off}"
 
+    def _op_maximize(self, a: dict[str, Any]) -> str:
+        """Maximize (or with ``restore: true`` un-maximize) the pinned/requested window via the WM."""
+        self._use_window(a["window"])
+        wid = self.ctx.window_id
+        if wid is None:
+            raise StepError("window_not_found",
+                            "No window to maximize: pin one with launch/focus or pass window.")
+        engine_fn = getattr(self.engine, "toggle_maximize", None)
+        driver_fn = getattr(getattr(self.engine, "driver", None), "toggle_maximize", None)
+        if not callable(engine_fn) or not callable(driver_fn):
+            raise StepError("not_supported", "Window maximize is not supported by this driver.")
+        res = engine_fn(wid)
+        if not res.ok:
+            if res.code == "not_supported":
+                raise StepError("not_supported", res.message or "Window maximize is not supported by this driver.")
+            self._check(res)
+        self._sleep(MAXIMIZE_SETTLE_S)
+        win = self.engine.resolve_window(wid) or self.ctx.window
+        self.ctx.window = win
+        self.ctx.origin = self.ctx.size = None
+        self.ctx.screen_dirty = True
+        self.ctx.had_action = True
+        rect = win.rect if win is not None else None
+        dims = f"{int(rect.w)}x{int(rect.h)}" if rect is not None else "unknown dimensions"
+        app = win.app if win is not None else self.ctx.app or "window"
+        verb = "restored" if a["restore"] else "maximized"
+        return f"{verb} {app} ({wid}): {dims}"
+
     def _op_close(self, a: dict[str, Any]) -> str:
         """Close the pinned (or ``window``) window through the window manager, like its close button."""
         query = a["window"] if a["window"] is not None else self.ctx.window_id
@@ -1761,7 +1856,7 @@ class MtpRunner:
             Element(0, "button", label), confirmed=confirmed, action="click_text", dialog=dialog, screen=screen)
         # a structured read lacks a web page's question; asked second, so that it can only add a refusal
         if allowed and found and not confirmed and win and judged_by_screen(label) and (
-                page := self.engine.page_texts(win)):
+                page := self.engine.page_texts(win, thorough=True)):
             allowed, reason = self.engine.risk_guard.check(
                 Element(0, "button", label), action="click_text", dialog=dialog, screen=[*screen, *page])
         if not allowed:
@@ -2230,6 +2325,8 @@ class MtpRunner:
         kw = {"before_png": ref} if ref is not None and ref != baseline else {}
         if self._can_speculate(fn):
             kw["on_stable"] = self._speculate_ocr
+        if self.ctx.last_input_op == "type" and self._supports_param(fn, "small_change_limit_s"):
+            kw["small_change_limit_s"] = TYPED_SMALL_SETTLE_S
         ok, png, info = _wait_outcome(fn(self._capture_or_none, baseline_png=baseline, require_change=req_change,
                                          stable_ms=a["stable_ms"], timeout_s=float(a["timeout_s"]), **kw), "settled")
         self.ctx.screen_dirty = True
@@ -2354,7 +2451,8 @@ class MtpRunner:
         if a["refresh"] or (not self.ctx.last_ocr_lines and self.ctx.last_snapshot is None):
             self._use_window(None)
             self._catch_up()
-            self._read("auto")
+            # "structured" never drops to OCR by itself: the page text is asked first, OCR below if it lacks it
+            self._read("auto" if self._cdp_page_texts() is None else "structured")
         wanted = normalize_text(a["contains"])
         if wanted and (self._says(wanted) or (self._read_ocr_too() and self._on_screen(wanted))):
             return f"found '{a['contains']}'"
@@ -2368,20 +2466,23 @@ class MtpRunner:
         gone = normalize_text(a["until_gone"] or "")
         deadline = self._clock() + float(a["timeout_s"])
         pause = max(0.05, a["poll_ms"] / 1000.0)
-        next_ocr, seen = self._clock() + WAIT_OCR_EVERY_S, None
+        mode = "auto" if a["mode"] == "text" else a["mode"]
+        last_ocr, seen = self._clock(), None
         while True:
-            self._read(a["mode"])
+            dom = mode == "auto" and self._cdp_page_texts() is not None
+            every = WAIT_OCR_EVERY_CDP_S if dom else WAIT_OCR_EVERY_S
+            self._read("structured" if dom else mode)
             found = not want or self._says(want)
             absent = gone and not self._says(gone)
             unsure = ""
             # The controls do not show all there is: a text is missing, or gone, only if OCR agrees. A miss is
             # checked a while into the wait (in "structured" mode only before failing) and again only when
             # the window looks different; "gone" is always checked before it is said.
-            due = self._clock() >= deadline or (a["mode"] != "structured" and self._clock() >= next_ocr)
+            due = self._clock() >= deadline or (mode != "structured" and self._clock() >= last_ocr + every)
             if not self.ctx.ocr_fresh and self._has_ocr() and ((found and absent) or (not found and due)):
                 now = (found and absent) or self._clock() >= deadline
                 if now or self._capture_or_none() != seen:
-                    next_ocr = self._clock() + WAIT_OCR_EVERY_S
+                    last_ocr = self._clock()
                     if self._read_ocr_too():
                         seen = self.ctx.last_png_bytes
                         found = not want or self._says(want)

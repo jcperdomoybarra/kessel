@@ -39,6 +39,9 @@ MAX_PORT = 65535
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 MAX_HANDSHAKE_BYTES = 64 * 1024
+PAGE_TEXT_TIMEOUT_S = 1.0  # a page blocked by alert() never answers
+MAX_PAGE_BLOCKS = 1500
+MAX_PAGE_CHARS = 100_000
 
 _OP_CONT, _OP_TEXT, _OP_BINARY = 0x0, 0x1, 0x2
 _OP_CLOSE, _OP_PING, _OP_PONG = 0x8, 0x9, 0xA
@@ -819,6 +822,42 @@ _READBACK_JS = (
     "return el.isContentEditable?String(el.innerText||el.textContent||''):null;})"
 )
 
+# One string per block element with something in the viewport: the whole paragraph, so it can be copied.
+_PAGE_TEXT_JS = r"""/*kessel:page-text*/(function(maxBlocks,maxChars){
+var out=[],total=0,buf='',seen=false;
+var SKIP=/^(script|style|noscript|template|input|textarea|select|svg|canvas|video|audio|object)$/i;
+var LEAF=/^(P|LI|PRE|TABLE|BLOCKQUOTE|H[1-6])$/;
+function full(){return out.length>=maxBlocks||total>=maxChars;}
+function flush(){var t=buf.replace(/\s+/g,' ').trim();
+ if(t&&seen&&!full()){t=t.slice(0,maxChars-total);out.push(t);total+=t.length;}buf='';seen=false;}
+function inView(rects,v){for(var i=0;i<rects.length;i++){var r=rects[i];
+  if(r.width>1&&r.height>1&&r.bottom>0&&r.right>0&&r.top<v.h&&r.left<v.w)return true;}return false;}
+function walk(node,view,shown){
+ if(full())return;
+ if(node.nodeType===3){if(!shown)return;buf+=node.nodeValue;
+  if(!seen&&/\S/.test(node.nodeValue)){var rg=node.ownerDocument.createRange();rg.selectNodeContents(node);
+   seen=inView(rg.getClientRects(),view);}return;}
+ if(node.nodeType!==1||SKIP.test(node.tagName))return;
+ if(node.tagName==='BR'){buf+=' ';return;}
+ var cs=node.ownerDocument.defaultView.getComputedStyle(node),d=cs.display;
+ if(d==='none'||parseFloat(cs.opacity)===0)return;
+ if(d!=='contents'&&cs.overflow!=='visible'){var box=node.getBoundingClientRect();
+  if(box.width<=1||box.height<=1)return;} /* screen-reader-only text */
+ if(node.tagName==='IFRAME'){var doc=null;try{doc=node.contentDocument;}catch(e){}
+  if(doc&&doc.body&&inView([node.getBoundingClientRect()],view)){
+   flush();walk(doc.body,{w:node.clientWidth,h:node.clientHeight},true);flush();}
+  return;}
+ var inline=/^(inline|contents|ruby)/.test(d),pad=d.indexOf('inline-')===0;
+ if(!inline&&LEAF.test(node.tagName)){var lr=node.getBoundingClientRect(); /* off screen: not walked, for speed */
+  if(lr.height>0&&(lr.bottom<=0||lr.top>=view.h)&&node.scrollHeight<=lr.height+1){flush();return;}}
+ if(!inline)flush();else if(pad)buf+=' ';
+ var kids=node.shadowRoot?node.shadowRoot.childNodes:node.childNodes;
+ if(node.tagName==='SLOT'&&node.assignedNodes().length)kids=node.assignedNodes();
+ for(var i=0;i<kids.length;i++)walk(kids[i],view,cs.visibility==='visible');
+ if(!inline)flush();else if(pad)buf+=' ';}
+if(document.body){walk(document.body,{w:window.innerWidth,h:window.innerHeight},true);flush();}
+return {hidden:document.visibilityState==='hidden',texts:out};})"""
+
 
 def _norm(text: str) -> str:
     return " ".join(text.lower().split())
@@ -982,7 +1021,9 @@ class CdpClient:
             return url
         return f"ws://{cfg.host}:{cfg.port}/devtools/page/{target.get('id', '')}"
 
-    def _eval(self, ws: CdpWebSocket, expression: str, *, user_gesture: bool = False) -> Any:
+    def _eval(
+        self, ws: CdpWebSocket, expression: str, *, user_gesture: bool = False, timeout: float | None = None
+    ) -> Any:
         params: dict[str, Any] = {
             "expression": expression,
             "returnByValue": True,
@@ -990,13 +1031,47 @@ class CdpClient:
         }
         if user_gesture:
             params["userGesture"] = True
-        res = ws.send_command("Runtime.evaluate", params, timeout=self.command_timeout)
+        res = ws.send_command("Runtime.evaluate", params, timeout=timeout or self.command_timeout)
         if res.get("exceptionDetails"):
             detail = res["exceptionDetails"]
             text = detail.get("text", "") if isinstance(detail, dict) else str(detail)
             raise CdpError(f"JavaScript exception: {text}")
         inner = res.get("result")
         return inner.get("value") if isinstance(inner, dict) else None
+
+    def _window_targets(self, cfg: CdpConfig, window: Window) -> list[dict[str, Any]]:
+        """Tabs that may be the one ``window`` shows, best first (several can share its title)."""
+        targets = self._targets(cfg)
+        target = self.match_target(window, targets)
+        if target is None:
+            # The compositor title can lag a fresh navigation; one tab in our own isolated browser is unambiguous.
+            lone = len(targets) == 1 and window.pid and window.pid in isolated_browser_pids(cfg.profile_dir)
+            return targets if lone else []
+        title = _norm(str(target.get("title", "")))
+        return [target, *(t for t in targets if t is not target and _norm(str(t.get("title", ""))) == title)]
+
+    def page_texts(self, window: Window) -> list[str] | None:
+        """Headings and paragraphs on screen in the tab ``window`` shows, read without touching the page;
+        None when CDP cannot read it (``[]``: it was read and shows no text)."""
+        if not self.is_enabled() or not self.is_browser_window(window):
+            return None
+        timeout = min(self.command_timeout, PAGE_TEXT_TIMEOUT_S)
+        expr = f"{_PAGE_TEXT_JS}({MAX_PAGE_BLOCKS},{MAX_PAGE_CHARS})"
+        found: list[str] | None = None
+        try:
+            cfg = self._cfg()
+            for target in self._window_targets(cfg, window):
+                with CdpWebSocket(self._ws_url(target, cfg), timeout=timeout) as ws:
+                    data = self._eval(ws, expr, timeout=timeout)
+                if not isinstance(data, dict) or not isinstance(data.get("texts"), list):
+                    continue
+                texts = [t for t in data["texts"] if isinstance(t, str) and t]
+                if not data.get("hidden"):
+                    return texts
+                found = texts if found is None else found  # e.g. the window is on another workspace
+        except (CdpError, OSError):
+            return None
+        return found
 
     def inspect_window(
         self, window: Window, *, seen_only: bool = True, max_elements: int = 200
@@ -1005,18 +1080,10 @@ class CdpClient:
             return None
         try:
             cfg = self._cfg()
-            targets = self._targets(cfg)
-            target = self.match_target(window, targets)
-            if (
-                target is None
-                and len(targets) == 1
-                and window.pid
-                and window.pid in isolated_browser_pids(cfg.profile_dir)
-            ):
-                # The compositor title can lag a fresh navigation; one tab in our own isolated browser is unambiguous.
-                target = targets[0]
-            if target is None:
+            targets = self._window_targets(cfg, window)
+            if not targets:
                 return None
+            target = targets[0]
             ws_url = self._ws_url(target, cfg)
             with CdpWebSocket(ws_url, timeout=self.command_timeout) as ws:
                 expr = f"{_COLLECT_JS}({json.dumps(bool(seen_only))},{int(max_elements)})"

@@ -112,7 +112,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
            "to bash (pkill, xdotool, scripts) or headless browsers for these. "
            "Runs 1..20 flat steps ({'op':..., args at top level}) locally with OCR, settle waits, UI memory "
            "and RiskGuard, stopping at the first failure. Start on turn 1 with launch (apps, optional args) "
-           "or open_url (web); no kessel_windows/kessel_doctor first. Close what you opened with "
+           "or open_url (web); no kessel_windows/kessel_doctor first. Maximize a tiled/narrow window with "
+           "{'op':'maximize'} (or window=<id/app>; restore=true to un-maximize) instead of hyprctl. "
+           "Close what you opened with "
            "{'op':'close'} (closes the pinned window, or window=<id/app>; a Save/Discard prompt is returned "
            "for you to answer); never pkill. "
            "PNGs are attached automatically ONLY when a step fails (0 image tokens on success); read_screen "
@@ -123,6 +125,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                      "{'op':'launch','app':'orca-slicer','args':['/path/a.stl'],'wait_ready':true}, "
                                      "{'op':'open_url','url':'https://example.com'}, "
                                      "{'op':'focus','window':'orca-slicer'}, "
+                                     "{'op':'maximize','window':'orca-slicer'}, "
                                      "{'op':'click_text','match':'Slice plate'}, "
                                      "{'op':'click_xy','x':548,'y':53}, "
                                      "{'op':'type','text':'hola','submit':true}, "
@@ -142,6 +145,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                    "url": {"type": "string", "description": "For open_url: http(s) URL to open."},
                                    "cdp": {"type": "boolean", "description": "For open_url: use CDP when enabled (default true)."},
                                    "window": {"type": "string", "description": "Window id, app class, or title."},
+                                   "restore": {"type": "boolean", "description": "For maximize: restore to tiled instead of maximizing."},
                                    "match": {"type": "string", "description": "For click_text: visible button/label text."},
                                    "nth": {"type": "integer", "minimum": 1,
                                            "description": "For click_text: pick the nth candidate after ambiguous_match."},
@@ -155,7 +159,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                    "index": {"type": "integer", "description": "For press/fill: AT-SPI2 element index."},
                                    "token": {"type": "string"},
                                    "snapshot_id": {"type": "string"},
-                                   "mode": {"type": "string", "enum": ["auto", "structured", "ocr", "vision"]},
+                                   "mode": {"type": "string", "enum": ["auto", "structured", "ocr", "vision", "text"],
+                                            "description": ("For read_screen: 'text' returns only the on-screen "
+                                                            "headings/paragraphs of a web page (to read or copy "
+                                                            "article text; no OCR or PNG).")},
                                    "wait_ready": {"type": "boolean"},
                                    "reuse_existing": {"type": "boolean"},
                                    "stable_ms": {"type": "integer"},

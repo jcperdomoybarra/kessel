@@ -54,6 +54,7 @@ def make_cdp(enabled: bool = True, pages: list[list[str]] | None = None, *, empt
         return cdp_snapshot(window, page)
 
     client.inspect_window = mock.Mock(side_effect=inspect_window)
+    client.page_texts = mock.Mock(return_value=None)  # no network
     client.verify_element_fresh = mock.Mock(return_value=(True, ""))
     client.press = mock.Mock(return_value=ActionResult(True, "press", path="cdp", delivery_mode="background"))
     client.fill = mock.Mock(return_value=ActionResult(True, "fill", path="cdp", delivery_mode="background"))

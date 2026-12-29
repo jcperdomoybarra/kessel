@@ -671,13 +671,19 @@ def content_crop(png_bytes: bytes, box: tuple[int, int, int, int]) -> tuple[byte
         return None
 
 
+CARET_LEVELS = 40  # of 255, against the background
+CARET_MAX_W = 4
+CARET_H = (14, 96)
+CARET_CLEAR = 12  # empty pixels on both sides: letters of a "Loading..." line stand closer than this
+
+
 def is_splash_or_blank(png_bytes: bytes, *, min_non_bg: float = 0.025, min_std: float = 5.0) -> bool:
     if not png_bytes:
         return True
     fp = frame_fingerprint(png_bytes)
     if fp["non_bg_ratio"] >= min_non_bg or fp["std"] >= min_std:
         return False
-    return not _has_top_chrome(fp.get("gray"))
+    return not (_has_top_chrome(fp.get("gray")) or _has_caret(fp.get("gray")))
 
 
 def _has_top_chrome(gray: Any) -> bool:
@@ -695,6 +701,35 @@ def _has_top_chrome(gray: Any) -> bool:
     if band.size == 0:
         return False
     return int(np.count_nonzero((np.abs(np.diff(band, axis=1)) >= 40).any(axis=0))) >= 80
+
+
+def _has_caret(gray: Any) -> bool:
+    """True if a thin upright bar stands alone: the text cursor, all an empty editor may draw."""
+    if gray is None:
+        return False
+    import numpy as np  # type: ignore
+
+    inner = gray[4:-4, 4:-4].astype(np.int16)  # without the window border
+    if inner.size == 0:
+        return False
+    ink = np.abs(inner - int(np.median(inner))) >= CARET_LEVELS
+    edges = np.diff(np.pad(ink, ((1, 1), (0, 0))).astype(np.int8), axis=0).T
+    xs, tops = np.nonzero(edges == 1)
+    bottoms = np.nonzero(edges == -1)[1]
+    tall = (bottoms - tops >= CARET_H[0]) & (bottoms - tops <= CARET_H[1])
+    for x, top, bottom in zip(xs[tall], tops[tall], bottoms[tall]):
+        if ink[top:bottom, max(0, x - CARET_CLEAR):x].any():
+            continue
+        cols = ink[top:bottom, x:x + CARET_MAX_W + CARET_CLEAR].any(axis=0)
+        width = int(np.argmin(cols)) if not cols.all() else len(cols)
+        if width <= CARET_MAX_W and not cols[width:width + CARET_CLEAR].any():
+            return True
+    return False
+
+
+def _only_caret_changed(fp_a: dict, fp_b: dict) -> bool:
+    box = changed_box(fp_a, fp_b)
+    return box is None or (box[2] <= CARET_MAX_W and box[3] <= CARET_H[1])
 
 
 def _pause(poll_ms: int, stable_since: float | None, stable_ms: int, now: float) -> float:
@@ -724,6 +759,7 @@ def wait_visual_ready(
     stable_since: float | None = None
     frames = skipped = 0
     ready = False
+    prev_blank = seen_content = False
     while True:
         now = clock_fn()
         try:
@@ -733,24 +769,25 @@ def wait_visual_ready(
         if png:
             frames += 1
             last_png = png
-            if require_non_blank and is_splash_or_blank(png):
-                skipped += 1
-                prev_fp, stable_since = None, None
+            blank = require_non_blank and is_splash_or_blank(png)
+            skipped += blank
+            fp = frame_fingerprint(png)
+            # a blank frame only belongs to a still stretch if nothing but a caret blinked
+            if prev_fp is not None and (
+                _only_caret_changed(prev_fp, fp) if blank or prev_blank else frame_diff(prev_fp, fp) < diff_threshold
+            ):
+                if stable_since is None:
+                    stable_since = now
             else:
-                fp = frame_fingerprint(png)
-                if prev_fp is not None and frame_diff(prev_fp, fp) < diff_threshold:
-                    if stable_since is None:
-                        stable_since = now
-                    if (now - stable_since) * 1000.0 >= stable_ms:
-                        ready = True
-                else:
-                    stable_since = None
-                prev_fp = fp
+                stable_since, seen_content = None, False
+            seen_content = seen_content or not blank
+            prev_fp, prev_blank = fp, blank
+            ready = seen_content and stable_since is not None and (now - stable_since) * 1000.0 >= stable_ms
         if ready:
             break
         if clock_fn() - start >= timeout_s:
             break
-        sleep_fn(_pause(poll_ms, stable_since, stable_ms, clock_fn()))
+        sleep_fn(_pause(poll_ms, stable_since if seen_content else None, stable_ms, clock_fn()))
     return last_png, {
         "ready": ready,
         "elapsed_s": round(clock_fn() - start, 3),
@@ -807,6 +844,7 @@ def wait_visual_settled(
     stable_ms: int = 600,
     timeout_s: float = 25.0,
     change_timeout_s: float | None = None,
+    small_change_limit_s: float | None = None,
     poll_ms: int = 120,
     change_threshold: float = 1.2,
     stable_threshold: float = 0.8,
@@ -818,26 +856,32 @@ def wait_visual_settled(
 
     A change too small for ``change_threshold`` is not taken at once, since a bigger one may be coming (echo
     first, answer later): when none has started by the limit, a small one that lasted ends the wait as
-    settled, with its box in ``small_change`` (from ``SMALL_CHANGE_LIMIT_S`` on, a small change that
-    lasted does not wait for the full limit). It is measured from ``before_png`` when the baseline was
-    taken after the action.
+    settled, with its box in ``small_change`` (from ``small_change_limit_s`` on, a small change that
+    lasted does not wait for the full limit; a caller whose action is expected to be small, like typing,
+    can pass ``SMALL_CHANGE_HOLD_S``). It is measured from ``before_png`` when the baseline was taken after
+    the action.
 
-    ``on_stable(png)``: called with the first frame of each stretch of stillness after the change, so work
-    on it (OCR) can overlap the ``stable_ms`` wait. The frame counts only if it is the one returned: a
-    caller must compare it with the final ``png`` and drop its work when they differ.
+    ``on_stable(png)``: called with each candidate frame once it has become still, both after a large change
+    and while a small lasting change is being held, so work on it (OCR) can overlap the wait. The frame counts
+    only if it is the one returned: a caller must compare it with the final ``png`` and drop its work when
+    they differ.
     """
     start = clock_fn()
     base_fp = frame_fingerprint(baseline_png) if baseline_png else None
     ref_fp = frame_fingerprint(before_png) if before_png and before_png != baseline_png else base_fp
     need_change = require_change and base_fp is not None
+    small_limit = SMALL_CHANGE_LIMIT_S if small_change_limit_s is None else max(
+        SMALL_CHANGE_HOLD_S, float(small_change_limit_s))
     start_limit = (
         min(timeout_s, max(5.0, stable_ms / 1000.0 * 3.0))
         if change_timeout_s is None else min(timeout_s, float(change_timeout_s))
     )
     changed = not need_change
     last_png: bytes | None = None
+    prev_png: bytes | None = None
     prev_fp: dict | None = None
     stable_since: float | None = None
+    notified: bytes | None = None
     frames = 0
     consec_none = 0
     settled = False
@@ -845,6 +889,19 @@ def wait_visual_settled(
     lost_window = False
     small_box: tuple[int, int, int, int] | None = None
     small_since: float | None = None
+
+    def offer(png: bytes) -> None:
+        """Give ``on_stable`` a frame once; OCR on it is keyed by its pixels, so a later different frame
+        can never reuse it."""
+        nonlocal notified
+        if on_stable is None or png == notified:
+            return
+        notified = png
+        try:
+            on_stable(png)
+        except Exception:  # only a head start: never a reason to fail the wait
+            pass
+
     while True:
         now = clock_fn()
         try:
@@ -860,21 +917,26 @@ def wait_visual_settled(
                 changed, small_box = True, None
             if not changed:
                 small_box = changed_box(ref_fp, fp)
-                small_since = None if small_box is None else now if small_since is None else small_since
+                if small_box is None:
+                    small_since = None
+                else:
+                    small_since = now if small_since is None else small_since
+                    # A small change that is still too (not a blinking caret) is the likely result:
+                    # offer its frame before the hold/limit wait so OCR overlaps it.
+                    if prev_fp is not None and frame_diff(prev_fp, fp) < stable_threshold and prev_png == png:
+                        offer(png)
             if changed:
                 if prev_fp is not None and frame_diff(prev_fp, fp) < stable_threshold:
                     if stable_since is None:
                         stable_since = now
-                        if on_stable is not None:
-                            try:
-                                on_stable(png)
-                            except Exception:  # only a head start: never a reason to fail the wait
-                                pass
+                        offer(png)
+                    elif prev_png == png:
+                        offer(png)  # it drifted slightly while still counted stable: offer the now-still frame
                     if (now - stable_since) * 1000.0 >= stable_ms:
                         settled = True
                 else:
                     stable_since = None
-            prev_fp = fp
+            prev_fp, prev_png = fp, png
         else:
             consec_none += 1
             if consec_none >= 4:
@@ -884,11 +946,13 @@ def wait_visual_settled(
             break
         elapsed = clock_fn() - start
         small_ready = small_box is not None and small_since is not None and now - small_since >= SMALL_CHANGE_HOLD_S
-        if need_change and not changed and (elapsed >= start_limit or (small_ready and elapsed >= SMALL_CHANGE_LIMIT_S)):
+        if need_change and not changed and (elapsed >= start_limit or (small_ready and elapsed >= small_limit)):
             if small_ready:
                 changed = settled = True
                 if frame_diff(ref_fp, prev_fp) >= change_threshold:
                     small_box = None  # a real transition that was over before the baseline
+                elif last_png is not None:
+                    offer(last_png)  # the accepted frame is still the same candidate; cached by its pixels
             else:
                 small_box, no_change = None, True
             break
