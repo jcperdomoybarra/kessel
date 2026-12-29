@@ -1188,7 +1188,7 @@ class MaximizeRecoveryTests(unittest.TestCase):
         runner = make_runner(driver, perception={"ocr_png": ocr_png})
         out = runner.run([{"op": "focus", "window": T3_ID}, {"op": "click_text", "match": "Slice plate"}])
         self.assertTrue(out["ok"], out)
-        self.assertEqual(calls, [None, "rapidocr"])
+        self.assertEqual(calls, [None, "rapidocr", "tesseract_x2"])  # fallback engines run concurrently
         self.assertEqual(driver.ops("click_xy")[0][1:3], (1240.0 + ORIGIN[0], 50.0 + ORIGIN[1]))
 
 

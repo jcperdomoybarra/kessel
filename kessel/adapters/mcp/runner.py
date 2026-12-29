@@ -148,7 +148,8 @@ ENUMS = {
 NON_EMPTY = {"launch": "app", "open_url": "url", "focus": "window", "click_text": "match", "keys": "combo",
              "assert_text": "contains"}
 # Codes that always halt the batch, even with stop_on_error=False.
-HALTING_CODES = frozenset({"confirmation_required", "password_prompt_open", "target_changed"})
+HALTING_CODES = frozenset({"app_unresponsive", "confirmation_required", "password_prompt_open",
+                           "target_changed"})
 # Failures an ``optional`` step may skip: the thing was simply not there / did not happen. Safety blocks never are.
 SKIPPABLE_CODES = frozenset({"text_not_found", "not_found", "wait_text_timeout", "wait_window_timeout",
                              "window_timeout", "ambiguous_match", "assertion_failed", "window_not_found"})
@@ -569,6 +570,7 @@ class RunContext:
     ocr_fresh: bool = False  # OCR of the whole window was part of the last read
     last_png_bytes: bytes | None = None
     ocr_cache: dict[tuple[bytes, str | None], tuple[list[Any], str | None]] = field(default_factory=dict)  # frame hash -> OCR
+    ocr_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)  # guards ocr_cache/ocr_inflight
     fresh_png: bytes | None = None  # settled frame a wait ended on: a read right after may use it, not re-shoot
     fresh_at: float = 0.0
     ocr_inflight: dict[tuple[bytes, str | None], threading.Thread] = field(default_factory=dict)  # speculative OCR
@@ -1064,25 +1066,44 @@ class MtpRunner:
     def _mark_fresh(self, png: bytes | None) -> None:
         self.ctx.fresh_png, self.ctx.fresh_at = (png, self._clock()) if png else (None, 0.0)
 
+    @staticmethod
+    def _ocr_key(png: bytes, engine: str | None = None) -> tuple[bytes, str | None]:
+        return hashlib.blake2b(png, digest_size=16).digest(), engine
+
+    @staticmethod
+    def _normalize_ocr(raw: list[Any]) -> tuple[list[Any], list[dict[str, Any]]]:
+        """``(kept_raw, normalized)`` for raw OCR lines that can be located on screen."""
+        pairs = [(line, n) for line in raw if (n := normalize_ocr_line(line))]
+        return [line for line, _ in pairs], [n for _, n in pairs]
+
+    def _cache_ocr(self, key: tuple[bytes, str | None], raw: list[Any], used: str | None) -> None:
+        with self.ctx.ocr_lock:
+            self.ctx.ocr_cache[key] = (list(raw), used)
+
     def _speculate_ocr(self, png: bytes) -> None:
         """OCR a settle candidate in the background. Cached under its own pixels' hash, so a frame that then
         changed can never be answered with this text; at most one job runs at a time."""
         fn = _hook(self.perception, "ocr_png", "ocr")
-        key = (hashlib.blake2b(png, digest_size=16).digest(), None)
+        key = self._ocr_key(png)
         ctx = self.ctx
-        if fn is None or key in ctx.ocr_cache or any(t.is_alive() for t in ctx.ocr_inflight.values()):
-            return
+        with ctx.ocr_lock:
+            if fn is None or key in ctx.ocr_cache or any(t.is_alive() for t in ctx.ocr_inflight.values()):
+                return
 
         def work() -> None:
             try:
                 res = fn(png)
-                ctx.ocr_cache[key] = (list((res[0] if isinstance(res, tuple) else res) or []),
-                                      res[1] if isinstance(res, tuple) and len(res) > 1 else None)
+                self._cache_ocr(key, list((res[0] if isinstance(res, tuple) else res) or []),
+                                res[1] if isinstance(res, tuple) and len(res) > 1 else None)
             except Exception:  # the read does its own OCR then
                 pass
 
-        ctx.ocr_inflight[key] = job = threading.Thread(target=work, daemon=True)
-        job.start()
+        job = threading.Thread(target=work, daemon=True)
+        with ctx.ocr_lock:
+            if key in ctx.ocr_cache or any(t.is_alive() for t in ctx.ocr_inflight.values()):
+                return
+            ctx.ocr_inflight[key] = job
+            job.start()
 
     def _can_speculate(self, fn: Callable[..., Any]) -> bool:
         """Only where a read after the settle will OCR the whole window anyway: the last read did."""
@@ -1104,23 +1125,45 @@ class MtpRunner:
     def _has_ocr(self) -> bool:
         return _hook(self.perception, "ocr_png", "ocr") is not None
 
-    def _ocr(self, png: bytes, *, engine: str | None = None) -> list[dict[str, Any]] | None:
-        """Normalized OCR lines (raw ones kept for find_text_match), or None when no OCR is available."""
+    def _ocr_result(self, png: bytes, *, engine: str | None = None) -> tuple[list[Any], str | None] | None:
+        """Raw OCR lines + engine name, from the batch cache or a fresh run; no batch state is touched."""
         fn = _hook(self.perception, "ocr_png", "ocr")
         if fn is None:
             return None
-        key = (hashlib.blake2b(png, digest_size=16).digest(), engine)
-        if (job := self.ctx.ocr_inflight.get(key)) is not None:  # started during the settle: finish, not redo
-            job.join()
-        if key in self.ctx.ocr_cache:  # identical pixels: never OCR them twice in one batch
-            raw = list(self.ctx.ocr_cache[key][0])
-        else:
-            res = fn(png, engine=engine) if engine is not None else fn(png)
-            raw = list((res[0] if isinstance(res, tuple) else res) or [])
-            self.ctx.ocr_cache[key] = (list(raw), res[1] if isinstance(res, tuple) and len(res) > 1 else None)
-        pairs = [(line, n) for line in raw if (n := normalize_ocr_line(line))]
-        self.ctx.last_ocr_raw = [line for line, _ in pairs]
-        return [n for _, n in pairs]
+        key = self._ocr_key(png, engine)
+        ctx = self.ctx
+        while True:
+            with ctx.ocr_lock:
+                if key in ctx.ocr_cache:  # identical pixels: never OCR them twice in one batch
+                    raw, used = ctx.ocr_cache[key]
+                    return list(raw), used
+                job = ctx.ocr_inflight.get(key)
+            if job is None:
+                break
+            job.join()  # started during the settle: finish, not redo
+            with ctx.ocr_lock:
+                if ctx.ocr_inflight.get(key) is job and not job.is_alive():
+                    ctx.ocr_inflight.pop(key, None)
+        res = fn(png, engine=engine) if engine is not None else fn(png)
+        raw = list((res[0] if isinstance(res, tuple) else res) or [])
+        used = res[1] if isinstance(res, tuple) and len(res) > 1 else None
+        with ctx.ocr_lock:
+            cached = ctx.ocr_cache.get(key)
+            if cached is None:
+                ctx.ocr_cache[key] = (list(raw), used)
+            else:
+                raw, used = cached
+        return list(raw), used
+
+    def _ocr(self, png: bytes, *, engine: str | None = None) -> list[dict[str, Any]] | None:
+        """Normalized OCR lines (raw ones kept for find_text_match), or None when no OCR is available."""
+        fetched = self._ocr_result(png, engine=engine)
+        if fetched is None:
+            return None
+        raw, _ = fetched
+        kept, lines = self._normalize_ocr(raw)
+        self.ctx.last_ocr_raw = kept
+        return lines
 
     def _find(self, match: str) -> list[dict[str, Any]]:
         hits = self._ocr_hits(match)
@@ -1141,26 +1184,58 @@ class MtpRunner:
 
     def _ocr_engine_used(self, png: bytes, engine: str | None = None) -> str | None:
         """Engine that actually produced a cached OCR result (``auto`` may have used another one)."""
-        entry = self.ctx.ocr_cache.get((hashlib.blake2b(png, digest_size=16).digest(), engine))
+        entry = None
+        with self.ctx.ocr_lock:
+            entry = self.ctx.ocr_cache.get(self._ocr_key(png, engine))
         return entry[1] if entry else None
 
     def _find_with_fallback(self, match: str) -> list[dict[str, Any]]:
         """Try current OCR lines first; on a miss, re-read once with neural RapidOCR and once with Tesseract on
-        an enlarged image (best-effort; numbers and units gain most). Reads that do not miss never pay for it."""
+        an enlarged image (best-effort; numbers and units gain most). Reads that do not miss never pay for it.
+
+        The two fallback engines are independent, so when both are needed they run concurrently and their
+        results are cached under their own keys; hits are always decided in priority order (rapidocr first).
+        """
         if hits := self._find(match):
             return hits
-        if not self.ctx.last_png_bytes:
+        png = self.ctx.last_png_bytes
+        if not png:
             return []
-        used = self._ocr_engine_used(self.ctx.last_png_bytes)
-        for engine in ("rapidocr", "tesseract_x2"):
-            if engine == used:  # the default OCR already ran this engine on these exact pixels
-                continue
+        used = self._ocr_engine_used(png)
+        engines = tuple(e for e in ("rapidocr", "tesseract_x2") if e != used)
+        if not engines:
+            return []
+        outcomes: dict[str, tuple[list[Any], list[dict[str, Any]]]] = {}
+        outcomes_lock = threading.Lock()
+        started = {engine: threading.Event() for engine in engines}
+
+        def work(engine: str) -> None:
+            started[engine].set()
             try:
-                lines = self._ocr(self.ctx.last_png_bytes, engine=engine)
-            except Exception:
+                fetched = self._ocr_result(png, engine=engine)
+            except Exception:  # best-effort: a missing/broken engine never blocks the other one
+                return
+            if fetched is None:
+                return
+            kept, lines = self._normalize_ocr(fetched[0])
+            with outcomes_lock:
+                outcomes[engine] = (kept, lines)
+
+        threads = []
+        for engine in engines:
+            thread = threading.Thread(target=work, args=(engine,), daemon=True)
+            thread.start()
+            started[engine].wait()  # launch in priority order; real engines then overlap
+            threads.append(thread)
+        for thread in threads:
+            thread.join()
+        for engine in engines:  # deterministic priority: rapidocr hit wins over tesseract_x2
+            if (outcome := outcomes.get(engine)) is None:
                 continue
+            kept, lines = outcome
             if not lines:
                 continue
+            self.ctx.last_ocr_raw = kept
             self.ctx.last_ocr_lines = lines
             if hits := self._find(match):
                 return hits

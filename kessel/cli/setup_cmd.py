@@ -189,7 +189,9 @@ def edit_json(path: Path, text: str | None, section: str, entry: dict, *, uninst
         return None
     if text is None or not text.strip():
         data.update(defaults or {})
-    data.setdefault(section, {})[SERVER_NAME] = entry
+    if servers is None:
+        servers = data[section] = {}
+    servers[SERVER_NAME] = entry
     return _dump_json(data)
 
 

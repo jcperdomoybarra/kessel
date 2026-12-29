@@ -1,22 +1,24 @@
-# Linux Drivers & Desktop Support Matrix
+# Drivers & Desktop Support Matrix
 
 Kessel separates desktop-environment specifics into small drivers built on top of `kessel/drivers/linux_common/` (shared AT-SPI2 reader, MPRIS media client, PNG/SoM helpers, and ephemeral `/dev/uinput` devices).
+
+**Support status is deliberately conservative:** only **Hyprland (Omarchy)** and **XFCE / X11 (Linux Mint)** (including Hermes Bot Screen's `Xvnc + XFCE` session) are live-tested and supported. **KDE Plasma (Wayland)**, **GNOME (Wayland)**, and **Windows (UI Automation)** are **experimental / in the backlog**: the drivers and unit tests exist, but live QA is still pending.
 
 ---
 
 ## Support Matrix
 
-| Desktop / Environment | Driver | Windowing | Structured UI | Visual Capture | Input Fallback | Verification Status |
+| Desktop / Environment | Driver | Windowing | Structured UI | Visual Capture | Input Fallback | Status |
 |---|---|---|---|---|---|---|
-| **Omarchy / Hyprland** | `hyprland_atspi` | Hyprland UNIX socket (`hyprctl` fallback) | AT-SPI2 | `grim` (in-memory) | Wayland virtual keyboard (`wtype` fallback) + `wl-copy` + ephemeral `/dev/uinput` | **Live QA verified** (E2E + stress test) |
-| **XFCE / Cinnamon / MATE / GNOME X11 / KDE X11 / i3 / Openbox** (e.g. Linux Mint) | `x11_atspi` | `ctypes` `libX11.so.6` (EWMH/ICCCM + RandR) | AT-SPI2 | `XGetImage` (in-memory, zero temp files) | `ctypes` `libXtst.so.6` + ephemeral X11 clipboard | **Live QA verified** on XFCE/Xvnc + unit-tested |
-| **Hermes Bot Screen (`Xvnc + xfwm4`)** | `x11_atspi` (auto via `desktop_env`) | `ctypes` `libX11.so.6` on `:20`–`:89` | Optional (AT-SPI2 disabled by Hermes `launcher.sh`) | `XGetImage` (~58 ms) | `libXtst` (~4 ms ASCII / ~8 ms Unicode) | **Live QA verified** (isolated from host desktop) |
-| **KDE Plasma Wayland (KWin 6)** | `kde_wayland` | Ephemeral KWin D-Bus scripts (`org.kde.KWin /Scripting`) | AT-SPI2 | `spectacle -b -n` | Ephemeral `/dev/uinput` (`EV_ABS` + keyboard) + `wl-copy` | **Unit-tested** (pending live QA on KDE Wayland) |
-| **GNOME Wayland (Mutter)** | `gnome_wayland` | AT-SPI2 windows (zero-setup) or optional `window-calls` D-Bus extension | AT-SPI2 | `gnome-screenshot` / Shell D-Bus | Ephemeral `/dev/uinput` (`EV_ABS` + keyboard) + `wl-copy` | **Unit-tested** (pending live QA on GNOME Wayland) |
+| **Hyprland / Omarchy** | `hyprland_atspi` | Hyprland UNIX socket (`hyprctl` fallback) | AT-SPI2 | `grim` (in-memory) | Wayland virtual keyboard (`wtype` fallback) + `wl-copy` + ephemeral `/dev/uinput` | **Tested & supported** — live QA verified (E2E + stress test) |
+| **XFCE / X11 (Linux Mint)** — also covers Hermes Bot Screen (`Xvnc + XFCE`); same driver targets other X11 desktops (Cinnamon, MATE, i3, Openbox), not individually live-tested | `x11_atspi` | `ctypes` `libX11.so.6` (EWMH/ICCCM + RandR) | AT-SPI2 | `XGetImage` (in-memory, zero temp files) | `ctypes` `libXtst.so.6` + ephemeral X11 clipboard | **Tested & supported** — live QA verified on XFCE / X11 and Hermes Bot Screen |
+| **KDE Plasma Wayland (KWin 6)** | `kde_wayland` | Ephemeral KWin D-Bus scripts (`org.kde.KWin /Scripting`) | AT-SPI2 | `spectacle -b -n` | Ephemeral `/dev/uinput` (`EV_ABS` + keyboard) + `wl-copy` | **Experimental / backlog** — unit-tested, live QA pending |
+| **GNOME Wayland (Mutter)** | `gnome_wayland` | AT-SPI2 windows (zero-setup) or optional `window-calls` D-Bus extension | AT-SPI2 | `gnome-screenshot` / Shell D-Bus | Ephemeral `/dev/uinput` (`EV_ABS` + keyboard) + `wl-copy` | **Experimental / backlog** — unit-tested, live QA pending |
+| **Windows (Win32 + UI Automation)** | `windows_uia` | Win32 (`user32`/`gdi32`/`dwmapi`, per-monitor DPI aware) | UI Automation via optional `comtypes` | GDI `BitBlt` (in-memory PNG) + optional Pillow SoM | UI Automation patterns (background) + Win32 `SendInput` (foreground) | **Experimental / backlog** — unit-tested, live QA pending (selectable only on Windows) |
 
 ---
 
-## 1. Omarchy / Hyprland (`hyprland_atspi`)
+## 1. Hyprland / Omarchy (`hyprland_atspi`) — *Tested & Supported*
 
 - **Required packages:** `python-gobject` (`gi`), `at-spi2-core`, `wtype`, `wl-clipboard` (`wl-copy`/`wl-paste`), `grim`, `systemd` (`busctl`).
 - **Optional packages:** `python-pillow` (Set-of-Marks labels and 1:1 logical downscaling on fractional-scale monitors), read/write access to `/dev/uinput` (`input` group or udev rule) for visual `click_xy`/`scroll`.
@@ -26,9 +28,9 @@ Kessel separates desktop-environment specifics into small drivers built on top o
 
 ---
 
-## 2. X11 Desktops — Linux Mint (XFCE / Cinnamon / MATE), Ubuntu/Debian/Arch X11 (`x11_atspi`)
+## 2. XFCE / X11 — Linux Mint (`x11_atspi`) — *Tested & Supported*
 
-Designed to work out of the box on standard X11 Linux desktops with **zero external X11 CLI dependencies** (no `xdotool`, `wmctrl`, `scrot`, `xclip`, or `xsel` required).
+Live QA verified on **XFCE / X11 (Linux Mint)** and on **Hermes Bot Screen** (`Xvnc + XFCE`, section 3). The same driver also targets other standard X11 desktops (Cinnamon, MATE, GNOME X11, KDE X11, i3, Openbox), but those have not been individually live-tested. It works with **zero external X11 CLI dependencies** (no `xdotool`, `wmctrl`, `scrot`, `xclip`, or `xsel` required).
 
 - **Required system libraries (already present on every X11 desktop):** `libX11.so.6` and `libXtst.so.6` (`libXrandr.so.2` optional for multi-monitor geometry).
 - **Recommended packages on Linux Mint / Ubuntu / Debian:**
@@ -63,7 +65,7 @@ Options: `--period-ms N` (default 3000), `--panel N` (default: the first panel).
 
 ---
 
-## 3. Hermes Bot Screen (`Xvnc + XFCE`)
+## 3. Hermes Bot Screen (`Xvnc + XFCE`) — *Tested & Supported*
 
 Hermes Agent launches a per-profile headless XFCE desktop inside TigerVNC (`Xvnc` on `:20`–`:89`) using an isolated `dbus-run-session`.
 
@@ -77,7 +79,7 @@ Hermes Agent launches a per-profile headless XFCE desktop inside TigerVNC (`Xvnc
 
 ---
 
-## 4. KDE Plasma Wayland (`kde_wayland`) — *Unit-Tested, Pending Live QA*
+## 4. KDE Plasma Wayland (`kde_wayland`) — *Experimental / Backlog (Unit-Tested, Pending Live QA)*
 
 - **Windowing:** runs short ephemeral JavaScript snippets through `org.kde.KWin /Scripting` (`loadScript` → `start` → `unloadScript`), with monitor bounding-box discovery via `kscreen-doctor -j`.
 - **Structured UI & media:** shared `linux_common` AT-SPI2 + MPRIS.
@@ -86,10 +88,21 @@ Hermes Agent launches a per-profile headless XFCE desktop inside TigerVNC (`Xvnc
 
 ---
 
-## 5. GNOME Wayland (`gnome_wayland`) — *Unit-Tested, Pending Live QA*
+## 5. GNOME Wayland (`gnome_wayland`) — *Experimental / Backlog (Unit-Tested, Pending Live QA)*
 
 Mutter intentionally restricts external processes from listing or focusing arbitrary windows for security. Kessel handles this cleanly in two modes:
 
 - **Zero-setup mode (no extensions):** enumerates all accessible windows directly from AT-SPI2 (`atspi:<bus>:<path>`), performs `DoAction`, `EditableText`, `GrabFocus`, and MPRIS media control, and uses ephemeral `/dev/uinput` (`EV_ABS` + keyboard) + `gnome-screenshot` when foreground input or screenshots are needed. `move_window` reports `code="extension_required"` clearly.
 - **Full mode (with `window-calls` extension):** if the GNOME Shell extension exposing `org.gnome.Shell.Extensions.Windows` is installed, Kessel automatically detects it via D-Bus and gains full opaque-window listing, `Activate` focus, and `MoveToWorkspace` support.
 - `kessel --driver gnome doctor` clearly reports which mode is active.
+
+---
+
+## 6. Windows — UI Automation (`windows_uia`) — *Experimental / Backlog (Unit-Tested, Pending Live QA)*
+
+The driver ships in the package but is only selectable on Windows; it has unit tests and **no live QA yet**.
+
+- **Windowing:** Win32 `EnumWindows` + DWM cloaked/frame queries (per-monitor DPI aware), shell windows filtered out. `move_window` returns `not_supported` because Windows has no public API to move another app's window between virtual desktops.
+- **Structured UI:** UI Automation tree through optional `comtypes` (`pip install comtypes`); without it `doctor` reports a warning and only windows, input and screenshots work. Background actions use UI Automation patterns (`Invoke`, `Toggle`, `Value`, `SelectionItem`, `ExpandCollapse`).
+- **Visual capture:** GDI `BitBlt` into an in-memory PNG, with optional Pillow set-of-marks annotation and occlusion checks.
+- **Input:** Win32 `SendInput` for foreground keyboard/mouse (including Unicode input); elevated windows still require Kessel to run elevated, and a locked/secure desktop is reported clearly.

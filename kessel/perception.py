@@ -221,7 +221,8 @@ def _enlarged(png_bytes: bytes) -> bytes:
     from PIL import Image  # type: ignore
 
     img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
-    return _png_of(img.resize((img.width * ENLARGE, img.height * ENLARGE), Image.LANCZOS))
+    # Bilinear is several times quicker than Lanczos on a 2x full-screen image and reads just as well.
+    return _png_of(img.resize((img.width * ENLARGE, img.height * ENLARGE), Image.Resampling.BILINEAR))
 
 
 def _scaled_back(line: OcrLine, k: float) -> OcrLine:

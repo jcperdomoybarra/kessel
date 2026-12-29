@@ -8,9 +8,9 @@
 ![Wayland + X11](https://img.shields.io/badge/display-Wayland%20%7C%20X11-orange)
 ![Version 1.0.1](https://img.shields.io/badge/version-1.0.1-informational)
 
-Kessel is an MCP server that lets **any MCP agent on Linux** (Claude Code, OpenCode, Codex, Antigravity, Hermes) drive real desktop apps and browsers. It reads the accessibility tree, the browser (CDP) and local OCR before it ever looks at a screenshot, and runs whole batches of steps locally.
+Kessel is an MCP server that lets **MCP agents** (Claude Code, OpenCode, Codex, Antigravity, Hermes) drive real desktop apps and browsers. It reads the accessibility tree, the browser (CDP) and local OCR before it ever looks at a screenshot, and runs whole batches of steps locally.
 
-Nothing stays resident: **`0 MB` idle RAM**, no daemons, no mandatory Python dependencies. Built for **Omarchy (Hyprland / Wayland)** and **XFCE / Hermes Bot Screen**.
+Nothing stays resident: **`0 MB` idle RAM**, no daemons, no mandatory Python dependencies. **Live-tested and supported on Hyprland (Omarchy)** and **XFCE / X11 (Linux Mint)**, including Hermes Bot Screen (`Xvnc + XFCE`). **KDE Plasma (Wayland)**, **GNOME (Wayland)**, and **Windows (UI Automation)** are experimental / in the backlog: code and unit tests exist, live QA is pending.
 
 ```bash
 git clone --branch v1.0.1 --depth 1 https://github.com/jcperdomoybarra/kessel.git ~/.local/share/kessel/src && python3 ~/.local/share/kessel/src/install.py
@@ -61,7 +61,7 @@ Modern agents (including Hermes Agent) already ship capable computer-use tools, 
 
 - On our benchmark, Hermes's native tool was **faster on OrcaSlicer** (16.8 s vs 20.6 s).
 - The **cost** advantage is modest (~20%), much smaller than the token gap.
-- Linux only. KDE and GNOME drivers are unit-tested but not live-verified.
+- **Live-tested support is Linux-only today:** Hyprland (Omarchy) and XFCE / X11 (Linux Mint). KDE Plasma Wayland, GNOME Wayland, and Windows UI Automation are experimental / in the backlog (code + unit tests, live QA pending).
 
 </details>
 
@@ -235,18 +235,26 @@ Hyprland split on Omarchy: a terminal with Claude Code (or OpenCode) on the left
 2. The agent sends one `kessel_run` batch. The passive Wayland overlay highlights every click in real time, in about 1–2 s and with no PNG sent to the model.
 3. The process exits and Kessel is back to `0 MB` idle RAM.
 
-## Supported desktops
+## Platform support
 
 The driver is autodetected from the session. `KESSEL_DRIVER` or `--driver` forces one.
 
+**Tested & supported (live QA verified):**
+
 | Driver | Covers | Status |
 |---|---|---|
-| `hyprland_atspi` | Omarchy / Hyprland (Wayland) | Live QA verified |
-| `x11_atspi` | XFCE, Cinnamon, MATE, i3, Openbox and other X11 desktops, plus **Hermes Bot Screen** (`Xvnc + XFCE`) | Live QA verified |
-| `kde_wayland` | KDE Plasma (KWin 6) | Unit-tested, live QA pending |
-| `gnome_wayland` | GNOME (Mutter) | Unit-tested, live QA pending |
+| `hyprland_atspi` | Hyprland (Omarchy), Wayland | **Tested & supported** — live QA verified |
+| `x11_atspi` | XFCE / X11 (Linux Mint), plus **Hermes Bot Screen** (`Xvnc + XFCE`). The same driver also targets other X11 desktops (Cinnamon, MATE, i3, Openbox), but those have not been individually live-tested. | **Tested & supported** — live QA verified on XFCE / X11 and Hermes Bot Screen |
 
-On XFCE, install `python3-gi gir1.2-glib-2.0 at-spi2-core python3-pil` and set `ACCESSIBILITY_ENABLED=1` in `~/.xprofile`. `kessel doctor` reports anything that is missing.
+**Experimental / in the backlog (code + unit tests only, live QA pending):**
+
+| Driver | Covers | Status |
+|---|---|---|
+| `kde_wayland` | KDE Plasma (KWin 6) | Experimental / backlog — unit-tested, live QA pending |
+| `gnome_wayland` | GNOME (Mutter) | Experimental / backlog — unit-tested, live QA pending |
+| `windows_uia` | Windows (Win32 + UI Automation) | Experimental / backlog — unit-tested, live QA pending; selectable only on Windows |
+
+On XFCE / Linux Mint, install `python3-gi gir1.2-glib-2.0 at-spi2-core python3-pil` and set `ACCESSIBILITY_ENABLED=1` in `~/.xprofile` or `~/.config/environment.d/91-kessel.conf`. `kessel doctor` reports anything that is missing.
 
 ## Documentation
 
@@ -254,7 +262,7 @@ On XFCE, install `python3-gi gir1.2-glib-2.0 at-spi2-core python3-pil` and set `
 - [Architecture](docs/ARCHITECTURE.md)
 - [Usage & CLI reference](docs/USAGE.md)
 - [Harnesses & MCP setup](docs/HARNESSES.md)
-- [Linux drivers & setup](docs/DRIVERS.md)
+- [Drivers & desktop support](docs/DRIVERS.md)
 - [Design decisions](docs/DECISIONS.md)
 
 ## Development

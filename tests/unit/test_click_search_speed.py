@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -108,6 +111,91 @@ class OcrEngineDedupeTest(unittest.TestCase):
         self.assertTrue(out["ok"], out)
         self.assertEqual(driver.captures, 1)  # shared between the read and the click
         self.assertEqual(len(driver.ops("click_xy")), 1)
+
+
+class SlowFallbackPerception(FakePerception):
+    """Simulates slow fallback engines; counts invocations safely from worker threads."""
+
+    def __init__(self, handler):
+        super().__init__()
+        self.handler = handler
+        self.calls: list[str] = []
+        self._lock = threading.Lock()
+
+    def ocr_png(self, png_bytes, engine=None):
+        if engine is None:
+            return [_line("Otra")], "tesseract"
+        with self._lock:
+            self.calls.append(engine)
+        return self.handler(engine)
+
+    def find_text_matches(self, lines, query):
+        return default_find_text_matches(lines, query)
+
+
+def _fallback_runner(handler):
+    runner = make_runner(OpaqueAppDriver(screen="home"), perception=SlowFallbackPerception(handler))
+    runner.ctx.last_png_bytes = b"frame"
+    return runner
+
+
+class ConcurrentFallbackTest(unittest.TestCase):
+    def test_two_slow_fallback_engines_overlap_and_both_results_are_cached(self):
+        def handler(engine):
+            time.sleep(0.1)
+            x = 40 if engine == "rapidocr" else 70
+            return [_line("Guardar", x, 50)], engine
+
+        runner = _fallback_runner(handler)
+        perception = runner.perception
+        t0 = time.monotonic()
+        hits = runner._find_with_fallback("Guardar")
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.18, f"fallback ran sequentially ({elapsed:.3f}s)")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["x"], 40.0)
+        self.assertEqual(perception.calls, ["rapidocr", "tesseract_x2"])
+        digest = hashlib.blake2b(b"frame", digest_size=16).digest()
+        for engine in ("rapidocr", "tesseract_x2"):
+            entry = runner.ctx.ocr_cache[(digest, engine)]
+            self.assertEqual(entry[1], engine)
+            self.assertEqual(entry[0][0]["text"], "Guardar")
+
+    def test_rapidocr_wins_even_when_tesseract_x2_finishes_first(self):
+        def handler(engine):
+            time.sleep(0.02 if engine == "tesseract_x2" else 0.08)
+            x = 70 if engine == "tesseract_x2" else 40
+            return [_line("Guardar", x, 50)], engine
+
+        runner = _fallback_runner(handler)
+        hits = runner._find_with_fallback("Guardar")
+        self.assertEqual(hits[0]["x"], 40.0)  # deterministic priority, not completion order
+        self.assertEqual(set(runner.perception.calls), {"rapidocr", "tesseract_x2"})
+
+    def test_concurrent_ocr_cache_writes_preserve_both_engines_and_reuse_them(self):
+        def handler(engine):
+            return [_line("Guardar" if engine == "rapidocr" else "Guardar \u00b7", 40, 50)], engine
+
+        runner = _fallback_runner(handler)
+        barrier = threading.Barrier(2)
+
+        def run(engine):
+            barrier.wait()
+            runner._ocr(b"frame", engine=engine)
+
+        threads = [threading.Thread(target=run, args=(engine,)) for engine in ("rapidocr", "tesseract_x2")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        digest = hashlib.blake2b(b"frame", digest_size=16).digest()
+        self.assertEqual(runner.ctx.ocr_cache[(digest, "rapidocr")][1], "rapidocr")
+        self.assertEqual(runner.ctx.ocr_cache[(digest, "tesseract_x2")][1], "tesseract_x2")
+        runner.ctx.last_ocr_lines, runner.ctx.last_ocr_raw = [], []
+        runner.perception.calls.clear()
+        hits = runner._find_with_fallback("Guardar")
+        self.assertEqual(hits[0]["x"], 40.0)
+        self.assertEqual(runner.perception.calls, [])  # both cached engines were reused without re-running
 
 
 class ColouredFillReuseTest(unittest.TestCase):

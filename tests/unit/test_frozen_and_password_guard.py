@@ -40,6 +40,18 @@ class BackgroundInputWithPromptOpenTest(unittest.TestCase):
         self.assertTrue(self.fill().ok)
         self.assertEqual(self.engine.secret_prompt, "")
 
+    def test_stop_on_error_false_halts_batch_on_password_prompt_open(self):
+        runner = MtpRunner(self.engine, sleep_fn=lambda s: None)
+        out = runner.run([
+            {"op": "focus", "window": "firefox"},
+            {"op": "type", "text": "hunter2"},
+            {"op": "type", "text": "should-not-run"},
+        ], stop_on_error=False)
+        self.assertEqual((out["ok"], out["error_code"], out["failed_step"]),
+                         (False, "password_prompt_open", 1), out)
+        self.assertEqual(len(out["steps"]), 2)
+        self.assertEqual(self.driver.calls_named("type_text"), [])
+
 
 class _Bus:
     """Answers Name/Role/State from the main loop; the methods in ``hung`` time out instead."""
@@ -144,6 +156,18 @@ class FrozenAppClickTest(unittest.TestCase):
                           {"op": "click_text", "match": "Report", "optional": True}])
         self.assertEqual((out["error_code"], out["failed_step"]), ("app_unresponsive", 1), out)
         self.assertEqual(self.driver.calls_named("press") + self.driver.calls_named("click_xy"), [])
+
+    def test_stop_on_error_false_halts_batch_on_app_unresponsive(self):
+        runner = self.runner(button("Report"))
+        out = runner.run([
+            {"op": "read_screen", "window": "firefox", "mode": "structured"},
+            {"op": "click_text", "match": "Report"},
+            {"op": "type", "text": "should-not-run"},
+        ], stop_on_error=False)
+        self.assertEqual((out["ok"], out["error_code"], out["failed_step"]),
+                         (False, "app_unresponsive", 1), out)
+        self.assertEqual(len(out["steps"]), 2)
+        self.assertEqual(self.driver.calls_named("type_text"), [])
 
 
 if __name__ == "__main__":

@@ -80,10 +80,13 @@ def plan(args, ctx: setup_cmd.Context) -> list[Step]:
     config_dir = args.config_dir or ctx.config_home / "kessel"
     venv = args.venv_dir or home / ".local" / "share" / "kessel" / "venv"
     bin_dir = args.bin_dir or home / ".local" / "bin"
+    protected = (Path("/"), home.resolve(), *home.resolve().parents)
     if args.purge:
         for path in (data_dir, config_dir):
-            if path.resolve() in (Path("/"), home.resolve(), *home.resolve().parents):
+            if path.resolve() in protected:
                 raise ValueError(f"refusing to purge {path}")
+    if venv.resolve() in protected:
+        raise ValueError(f"refusing to remove {venv}")
 
     from kessel.adapters.omarchy.install import PLUGIN_ID
 
