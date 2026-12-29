@@ -837,7 +837,8 @@ class LiveQaFixesTest(unittest.TestCase):
             {"op": "read_screen"},
         ])
         self.assertTrue(out["ok"], out)
-        self.assertEqual(seen_req, [False])
+        self.assertEqual(seen_req, [])  # visual readiness already settled: no second visual wait
+        self.assertIn("screen already settled after launch", out["steps"][1]["message"])
 
         # Top-level window + lost_window -> window_not_visible
         lost_perc = {

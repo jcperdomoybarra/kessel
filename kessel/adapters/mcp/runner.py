@@ -603,6 +603,7 @@ class RunContext:
     snapshot_fresh: bool = False  # last_snapshot describes the screen as it is now (no action since it)
     _screen_dirty: bool = True  # an action may have changed the screen since the last read
     had_action: bool = False  # at least one mutating UI step ran in this batch
+    settled_after: str | None = None  # launch/wait_text already left the screen settled; any input/change clears
     launch_before_ids: set[str] = field(default_factory=set)
     image_needed: bool = False  # last read had no usable text (or include_image=True)
     remembered: list[str] = field(default_factory=list)
@@ -683,11 +684,13 @@ class MtpRunner:
                         self.ctx.settle_next = _settle_follows(program, i)
                         self.ctx.read_follows = _read_follows(program, i)
                         self.ctx.last_input_op = step["op"]
+                        self.ctx.settled_after = None  # a mutating input invalidates the earlier ready/settled state
                     if step["op"] == "wait_settled":
                         self.ctx.next_read_mode = _read_mode_after(program, i)
                     if step["op"] not in ("read_screen", "assert_text"):
                         self.ctx.unread_input = None
-                        self.ctx.fresh_png = None  # whatever this step does, the settled frame is no longer the screen
+                        if step["op"] != "wait_settled":  # an already-settled wait_settled keeps the frame it reuses
+                            self.ctx.fresh_png = None  # whatever this step does, the settled frame is no longer the screen
                     self._verify_confirmation(step)
                     entry["message"] = self._handlers[step["op"]](step)
                     completed += 1
@@ -807,6 +810,7 @@ class MtpRunner:
             self.ctx.screen_dirty = True
             self.ctx.last_click_text = None
             self.ctx.input_since_bind = False
+            self.ctx.settled_after = None  # another window is a different screen
         self.ctx.window_id, self.ctx.app, self.ctx.window = win.id, win.app, win
 
     def _fit_on_screen(self) -> str:
@@ -819,6 +823,7 @@ class MtpRunner:
         self.ctx.window = self.engine.resolve_window(wid) or self.ctx.window
         self.ctx.origin = self.ctx.size = None
         self.ctx.screen_dirty = True
+        self.ctx.settled_after = None
         return f"; {note}"
 
     def _rebind_if_replaced(self, *, query: str | None = None,
@@ -1556,6 +1561,7 @@ class MtpRunner:
         return prompt
 
     def _op_launch(self, a: dict[str, Any]) -> str:
+        self.ctx.settled_after = None
         query = a["app"].strip()
         extra_args = list(a["args"] or ())
         before = list(self.engine.list_windows())
@@ -1607,10 +1613,10 @@ class MtpRunner:
                 self._sleep(0.2)
         self._bind(win)
         front = self._focus_window(win) if a["focus"] and not win.focused else ""
-        ready = ""
+        ready, visually_ready = "", False
         if not reused and a["wait_ready"] and _hook(self.perception, "wait_visual_ready"):
-            ready = "; visual ready" if self._wait_ready(float(a["wait_seconds"]), a["settle_ms"], query=query) else \
-                "; not visually stable yet"
+            visually_ready = self._wait_ready(float(a["wait_seconds"]), a["settle_ms"], query=query)
+            ready = "; visual ready" if visually_ready else "; not visually stable yet"
         elif not reused and a["settle_ms"] > 0:
             self._sleep(a["settle_ms"] / 1000.0)
         if not reused:
@@ -1623,10 +1629,13 @@ class MtpRunner:
         what = f"reused window {win.id}" if reused else f"launched {source} (pid={pid}, window={win.id})"
         off = self._fit_on_screen()
         self._maybe_proactive_maximize()
+        if visually_ready:
+            self.ctx.settled_after = "launch"  # launch already waited for visual readiness
         note = prompt_note(self._note_prompt(find_secret_prompt(before if reused else self.engine.list_windows(), query)))
         return f"{what} app={win.app}{ready}{off}{front}{note}"
 
     def _op_open_url(self, a: dict[str, Any]) -> str:
+        self.ctx.settled_after = None
         try:
             url = cdp_mod.validate_http_url(a["url"])
         except cdp_mod.CdpError as e:
@@ -1749,6 +1758,7 @@ class MtpRunner:
         self.ctx.origin = self.ctx.size = None
         self.ctx.screen_dirty = True
         self.ctx.had_action = True
+        self.ctx.settled_after = None
         rect = win.rect if win is not None else None
         dims = f"{int(rect.w)}x{int(rect.h)}" if rect is not None else "unknown dimensions"
         app = win.app if win is not None else self.ctx.app or "window"
@@ -1799,6 +1809,7 @@ class MtpRunner:
             self.ctx.auto_maximized_window_id = None
         self.ctx.screen_dirty = True
         self.ctx.had_action = True
+        self.ctx.settled_after = None
         return f"closed {win.app} ({win.id})"
 
     def _op_read_screen(self, a: dict[str, Any]) -> str:
@@ -2305,6 +2316,8 @@ class MtpRunner:
         if self._is_dialog(before):
             self._settle_dialogs()  # it may be closing: see that before taking it as the window to watch
         self._use_window(a["window"])
+        if self.ctx.settled_after:  # launch/wait_text already waited and nothing mutated since
+            return f"screen already settled after {self.ctx.settled_after}"
         dialog_closed = self._is_dialog(before) and self.ctx.window_id == before.transient_for
         if (tid := self._cdp_settle_target()) is not None:
             res = self.engine.cdp.wait_dom_settled(target_id=tid, stable_ms=min(int(a["stable_ms"]), 350),
@@ -2327,6 +2340,7 @@ class MtpRunner:
             kw["on_stable"] = self._speculate_ocr
         if self.ctx.last_input_op == "type" and self._supports_param(fn, "small_change_limit_s"):
             kw["small_change_limit_s"] = TYPED_SMALL_SETTLE_S
+        self.ctx.fresh_png = None  # a real settle wait replaces any older frame
         ok, png, info = _wait_outcome(fn(self._capture_or_none, baseline_png=baseline, require_change=req_change,
                                          stable_ms=a["stable_ms"], timeout_s=float(a["timeout_s"]), **kw), "settled")
         self.ctx.screen_dirty = True
@@ -2383,6 +2397,7 @@ class MtpRunner:
         self.ctx.window = win
         self.ctx.origin = self.ctx.size = None
         self.ctx.screen_dirty = True
+        self.ctx.settled_after = None
         # Wait for compositor resize animation + app repaint to settle before running OCR.
         _wait_outcome(fn(self._capture_or_none, baseline_png=None, require_change=False,
                          stable_ms=350, timeout_s=2.5), "settled")
@@ -2431,6 +2446,7 @@ class MtpRunner:
         ctx.window = win
         ctx.origin = ctx.size = None
         ctx.screen_dirty = True
+        ctx.settled_after = None
         if fn := _hook(self.perception, "wait_visual_settled"):
             _wait_outcome(fn(self._capture_or_none, baseline_png=None, require_change=False,
                              stable_ms=350, timeout_s=2.5), "settled")
@@ -2493,7 +2509,11 @@ class MtpRunner:
                 done = " and ".join(p for p in (f"found '{a['contains']}'" if want else "",
                                                 f"'{a['until_gone']}' gone{unsure}" if gone else "") if p)
                 if self.ctx.ocr_fresh:
-                    self._mark_fresh(self.ctx.last_png_bytes)  # OCR'd just now: a read right after reuses it
+                    # OCR'd just now on this exact frame: an immediate read reuses both frame and OCR
+                    self.ctx.screen_dirty = False
+                    self.ctx.ocr_fresh = True
+                    self._mark_fresh(self.ctx.last_png_bytes)
+                    self.ctx.settled_after = "wait_text"
                 return done + self._ocr_summary(want)
             if self._clock() >= deadline:
                 break

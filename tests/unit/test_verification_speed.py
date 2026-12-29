@@ -21,6 +21,7 @@ class Hooks(FakePerception):
         super().__init__()
         self.driver, self.flip_to, self.gate = driver, flip_to, gate
         self.ocr_frames, self.captures_at_settle = [], None
+        self.settle_calls = 0
         self._lock = threading.Lock()
 
     def ocr_png(self, png):
@@ -32,6 +33,7 @@ class Hooks(FakePerception):
 
     def wait_visual_settled(self, grab_png, *, baseline_png=None, require_change=True, stable_ms=600,
                             timeout_s=25.0, on_stable=None, **_):
+        self.settle_calls += 1
         first = grab_png()
         if on_stable:
             on_stable(first)
@@ -95,6 +97,48 @@ class SettledFrameReuse(unittest.TestCase):
             {"op": "keys", "combo": "x"}, {"op": "read_screen", "mode": "ocr"}])
         self.assertTrue(out["ok"], out)
         self.assertGreater(driver.captures, perception.captures_at_settle)
+
+
+class RedundantWaitSkip(unittest.TestCase):
+    def test_wait_settled_after_launch_visual_ready_skips_visual_settle(self):
+        driver = OpaqueAppDriver(open_window=False)
+        perception = Hooks(driver)
+        out = make_runner(driver, perception=perception).run([
+            {"op": "launch", "app": "t3code", "wait_ready": True},
+            {"op": "wait_settled"},
+        ])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(perception.settle_calls, 0)
+        self.assertIn("screen already settled after launch", out["steps"][1]["message"])
+
+    def test_click_wait_text_settled_read_skips_wait_and_reuses_ocr(self):
+        driver = OpaqueAppDriver(screen="home")
+        perception = Hooks(driver)
+        out = make_runner(driver, perception=perception).run([
+            {"op": "focus", "window": T3_ID},
+            {"op": "click_xy", "x": 10, "y": 10},
+            {"op": "wait_text", "contains": "New chat", "mode": "ocr"},
+            {"op": "wait_settled"},
+            {"op": "read_screen", "mode": "ocr"},
+        ])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(perception.settle_calls, 0)
+        self.assertIn("screen already settled after wait_text", out["steps"][3]["message"])
+        self.assertEqual(driver.captures, 2)  # click's pre-action capture + wait_text's single OCR frame
+        self.assertEqual(perception.ocr_frames, [b"PNG:home"])  # read_screen reuses wait_text's OCR
+        self.assertIn("New chat", out["screen_text"])
+
+    def test_input_after_launch_still_runs_wait_settled_normally(self):
+        driver = OpaqueAppDriver(open_window=False)
+        perception = Hooks(driver)
+        out = make_runner(driver, perception=perception).run([
+            {"op": "launch", "app": "t3code", "wait_ready": True},
+            {"op": "click_xy", "x": 10, "y": 10},
+            {"op": "wait_settled"},
+        ])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(perception.settle_calls, 1)
+        self.assertEqual(out["steps"][2]["message"], "screen settled")
 
 
 class StaleSpeculation(unittest.TestCase):
@@ -166,11 +210,12 @@ class WaitTextSettleReuse(unittest.TestCase):
         out = make_runner(driver, perception=perception).run([
             {"op": "focus", "window": T3_ID},
             {"op": "wait_text", "contains": "Hola", "mode": "ocr"},
+            {"op": "click_xy", "x": 10, "y": 10},  # input after wait_text: wait_settled runs again
             {"op": "wait_settled"},
             {"op": "read_screen", "mode": "ocr"},
         ])
         self.assertTrue(out["ok"], out)
-        self.assertIn("small change", out["steps"][2]["message"])
+        self.assertIn("small change", out["steps"][3]["message"])
         self.assertEqual(driver.captures, perception.captures_at_settle)  # read reuses settled frame
         self.assertEqual(perception.ocr_frames.count(b"PNG:home"), 1)  # speculative job served the read
         self.assertIn("Ask anything", out["screen_text"])
