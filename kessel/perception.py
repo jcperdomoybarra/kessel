@@ -913,7 +913,10 @@ def wait_visual_settled(
             frames += 1
             last_png = png
             fp = frame_fingerprint(png)
-            if not changed and base_fp is not None and frame_diff(base_fp, fp) >= change_threshold:
+            if not changed and (
+                (base_fp is not None and frame_diff(base_fp, fp) >= change_threshold)
+                or (ref_fp is not None and ref_fp is not base_fp and frame_diff(ref_fp, fp) >= change_threshold)
+            ):
                 changed, small_box = True, None
             if not changed:
                 small_box = changed_box(ref_fp, fp)

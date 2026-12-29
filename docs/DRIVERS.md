@@ -2,7 +2,7 @@
 
 Kessel separates desktop-environment specifics into small drivers built on top of `kessel/drivers/linux_common/` (shared AT-SPI2 reader, MPRIS media client, PNG/SoM helpers, and ephemeral `/dev/uinput` devices).
 
-**Support status is deliberately conservative:** only **Hyprland (Omarchy)** and **XFCE / X11 (Linux Mint)** (including Hermes Bot Screen's `Xvnc + XFCE` session) are live-tested and supported. **KDE Plasma (Wayland)**, **GNOME (Wayland)**, and **Windows (UI Automation)** are **experimental / in the backlog**: the drivers and unit tests exist, but live QA is still pending.
+**Support status:** only **Hyprland (Omarchy)** and **XFCE / X11 (Linux Mint)** (including `Xvnc + XFCE`) are live-tested and supported today. **KDE Plasma (Wayland)**, **GNOME (Wayland)**, and **Windows (UI Automation)** are **planned / in the backlog** (live QA pending).
 
 ---
 
@@ -12,9 +12,9 @@ Kessel separates desktop-environment specifics into small drivers built on top o
 |---|---|---|---|---|---|---|
 | **Hyprland / Omarchy** | `hyprland_atspi` | Hyprland UNIX socket (`hyprctl` fallback) | AT-SPI2 | `grim` (in-memory) | Wayland virtual keyboard (`wtype` fallback) + `wl-copy` + ephemeral `/dev/uinput` | **Tested & supported** — live QA verified (E2E + stress test) |
 | **XFCE / X11 (Linux Mint)** — also covers Hermes Bot Screen (`Xvnc + XFCE`); same driver targets other X11 desktops (Cinnamon, MATE, i3, Openbox), not individually live-tested | `x11_atspi` | `ctypes` `libX11.so.6` (EWMH/ICCCM + RandR) | AT-SPI2 | `XGetImage` (in-memory, zero temp files) | `ctypes` `libXtst.so.6` + ephemeral X11 clipboard | **Tested & supported** — live QA verified on XFCE / X11 and Hermes Bot Screen |
-| **KDE Plasma Wayland (KWin 6)** | `kde_wayland` | Ephemeral KWin D-Bus scripts (`org.kde.KWin /Scripting`) | AT-SPI2 | `spectacle -b -n` | Ephemeral `/dev/uinput` (`EV_ABS` + keyboard) + `wl-copy` | **Experimental / backlog** — unit-tested, live QA pending |
-| **GNOME Wayland (Mutter)** | `gnome_wayland` | AT-SPI2 windows (zero-setup) or optional `window-calls` D-Bus extension | AT-SPI2 | `gnome-screenshot` / Shell D-Bus | Ephemeral `/dev/uinput` (`EV_ABS` + keyboard) + `wl-copy` | **Experimental / backlog** — unit-tested, live QA pending |
-| **Windows (Win32 + UI Automation)** | `windows_uia` | Win32 (`user32`/`gdi32`/`dwmapi`, per-monitor DPI aware) | UI Automation via optional `comtypes` | GDI `BitBlt` (in-memory PNG) + optional Pillow SoM | UI Automation patterns (background) + Win32 `SendInput` (foreground) | **Experimental / backlog** — unit-tested, live QA pending (selectable only on Windows) |
+| **KDE Plasma Wayland (KWin 6)** | `kde_wayland` | Ephemeral KWin D-Bus scripts (`org.kde.KWin /Scripting`) | AT-SPI2 | `spectacle -b -n` | Ephemeral `/dev/uinput` (`EV_ABS` + keyboard) + `wl-copy` | **Planned (backlog)** — live QA pending |
+| **GNOME Wayland (Mutter)** | `gnome_wayland` | AT-SPI2 windows (zero-setup) or optional `window-calls` D-Bus extension | AT-SPI2 | `gnome-screenshot` / Shell D-Bus | Ephemeral `/dev/uinput` (`EV_ABS` + keyboard) + `wl-copy` | **Planned (backlog)** — live QA pending |
+| **Windows (Win32 + UI Automation)** | `windows_uia` | Win32 (`user32`/`gdi32`/`dwmapi`, per-monitor DPI aware) | UI Automation via optional `comtypes` | GDI `BitBlt` (in-memory PNG) + optional Pillow SoM | UI Automation patterns (background) + Win32 `SendInput` (foreground) | **Planned (backlog)** — live QA pending |
 
 ---
 

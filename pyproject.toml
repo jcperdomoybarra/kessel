@@ -12,7 +12,7 @@ authors = [{ name = "jcperdomoybarra" }]
 requires-python = ">=3.11"
 keywords = ["computer-use", "llm", "agents", "mcp", "accessibility", "at-spi", "linux", "wayland", "x11", "automation"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",

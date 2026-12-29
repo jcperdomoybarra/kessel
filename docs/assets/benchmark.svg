@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 420" width="920" height="420" role="img" aria-label="Kessel vs Built-in computer-use benchmark and architecture">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .card { fill: #161b22; stroke: #30363d; stroke-width: 1; }
+      .title { fill: #f0f6fc; font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .sub { fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .label { fill: #c9d1d9; font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .val-k { fill: #7ee787; font: 700 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .val-b { fill: #8b949e; font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .kessel { fill: #2ea043; }
+      .builtin { fill: #484f58; }
+      .pill { fill: #1f6feb; }
+      .step { fill: #21262d; stroke: #388bfd; stroke-width: 1.2; }
+      .step-ok { fill: #132a1e; stroke: #2ea043; stroke-width: 1.2; }
+      .step-txt { fill: #f0f6fc; font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .step-sub { fill: #8b949e; font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .arrow { stroke: #58a6ff; stroke-width: 1.8; fill: none; marker-end: url(#ah); }
+      .grid { stroke: #21262d; stroke-width: 1; }
+      .axis { fill: #6e7681; font: 400 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    </style>
+    <marker id="ah" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#58a6ff"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" width="920" height="420" rx="12"/>
+
+  <!-- LEFT PANEL: BENCHMARK BARS -->
+  <rect class="card" x="16" y="16" width="560" height="388" rx="10"/>
+  <text class="title" x="36" y="46">Kessel vs Built-in Computer-Use (Wall-Clock, lower is better)</text>
+  <text class="sub" x="36" y="66">Claude Sonnet 5.6 · 4 real tasks × 2 counter-balanced rounds · 16/16 PASS · Omarchy / Hyprland</text>
+
+  <!-- Legend -->
+  <rect class="kessel" x="36" y="80" width="12" height="12" rx="2"/>
+  <text class="sub" x="54" y="90">Kessel (MCP + AT-SPI2 / CDP / Local OCR)</text>
+  <rect class="builtin" x="310" y="80" width="12" height="12" rx="2"/>
+  <text class="sub" x="328" y="90">Built-in computer-use tool</text>
+
+  <!-- Gridlines (x=190 to x=510 => 320px = 90s => 3.555 px/s) -->
+  <line class="grid" x1="190" y1="104" x2="190" y2="372"/>
+  <line class="grid" x1="297" y1="104" x2="297" y2="372"/>
+  <line class="grid" x1="403" y1="104" x2="403" y2="372"/>
+  <line class="grid" x1="510" y1="104" x2="510" y2="372"/>
+  <text class="axis" x="186" y="390">0s</text>
+  <text class="axis" x="288" y="390">30s</text>
+  <text class="axis" x="394" y="390">60s</text>
+  <text class="axis" x="501" y="390">90s</text>
+
+  <!-- Row 1: Calculator (24.7s vs 21.4s) -->
+  <text class="label" x="36" y="130">Calculator</text>
+  <text class="sub" x="36" y="145">42 × 7 (−47% cost)</text>
+  <rect class="kessel" x="190" y="114" width="88" height="14" rx="3"/>
+  <text class="val-k" x="284" y="125">24.7s</text>
+  <rect class="builtin" x="190" y="132" width="76" height="14" rx="3"/>
+  <text class="val-b" x="272" y="143">21.4s</text>
+
+  <!-- Row 2: Multi-window (57.5s vs 73.9s) -->
+  <text class="label" x="36" y="185">Multi-window</text>
+  <text class="sub" x="36" y="200">−47% calls · −50% tok</text>
+  <rect class="kessel" x="190" y="169" width="204" height="14" rx="3"/>
+  <text class="val-k" x="400" y="180">57.5s</text>
+  <rect class="builtin" x="190" y="187" width="263" height="14" rx="3"/>
+  <text class="val-b" x="459" y="198">73.9s</text>
+
+  <!-- Row 3: Web -> Desktop (60.1s vs 78.8s) -->
+  <text class="label" x="36" y="240">3 Webs → Editor</text>
+  <text class="sub" x="36" y="255">CDP (best: 30.4s)</text>
+  <rect class="kessel" x="190" y="224" width="214" height="14" rx="3"/>
+  <text class="val-k" x="410" y="235">60.1s</text>
+  <rect class="builtin" x="190" y="242" width="280" height="14" rx="3"/>
+  <text class="val-b" x="476" y="253">78.8s</text>
+
+  <!-- Row 4: OrcaSlicer 3D (77.0s vs 71.6s) -->
+  <text class="label" x="36" y="295">OrcaSlicer 3D</text>
+  <text class="sub" x="36" y="310">3DBenchy + slice</text>
+  <rect class="kessel" x="190" y="279" width="274" height="14" rx="3"/>
+  <text class="val-k" x="470" y="290">77.0s</text>
+  <rect class="builtin" x="190" y="297" width="255" height="14" rx="3"/>
+  <text class="val-b" x="451" y="308">71.6s</text>
+
+  <!-- Divider -->
+  <line x1="36" y1="325" x2="556" y2="325" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+
+  <!-- Row 5: Overall average (54.8s vs 61.4s) -->
+  <text class="label" x="36" y="349">Overall Mean</text>
+  <text class="sub" x="36" y="364">8 runs each (−11%)</text>
+  <rect class="kessel" x="190" y="335" width="195" height="15" rx="3"/>
+  <text class="val-k" x="391" y="347">54.8s</text>
+  <rect class="builtin" x="190" y="354" width="218" height="15" rx="3"/>
+  <text class="val-b" x="414" y="366">61.4s</text>
+
+  <!-- RIGHT PANEL: HOW KESSEL WORKS -->
+  <rect class="card" x="592" y="16" width="312" height="388" rx="10"/>
+  <text class="title" x="612" y="46">How Kessel Works</text>
+  <text class="sub" x="612" y="66">Structured first, pixels last, 0 MB idle</text>
+
+  <rect class="step" x="612" y="88" width="272" height="48" rx="8"/>
+  <text class="step-txt" x="626" y="109">1. Any MCP Agent</text>
+  <text class="step-sub" x="626" y="126">Sends 1–20 batched steps via kessel_run</text>
+
+  <line class="arrow" x1="748" y1="136" x2="748" y2="158"/>
+
+  <rect class="step" x="612" y="160" width="272" height="62" rx="8"/>
+  <text class="step-txt" x="626" y="181">2. Structured Perception First</text>
+  <text class="step-sub" x="626" y="198">AT-SPI2 (native apps) · CDP (DOM + text)</text>
+  <text class="step-sub" x="626" y="213">Local OCR + settle only for opaque 3D/canvas</text>
+
+  <line class="arrow" x1="748" y1="222" x2="748" y2="244"/>
+
+  <rect class="step" x="612" y="246" width="272" height="54" rx="8"/>
+  <text class="step-txt" x="626" y="267">3. RiskGuard + Native Input</text>
+  <text class="step-sub" x="626" y="284">Blocks send/delete/password · Wayland/X11</text>
+
+  <line class="arrow" x1="748" y1="300" x2="748" y2="322"/>
+
+  <rect class="step-ok" x="612" y="324" width="272" height="60" rx="8"/>
+  <text class="step-txt" x="626" y="345">4. Verified Result &amp; Exit</text>
+  <text class="step-sub" x="626" y="362">Returns text state (no routine PNGs)</text>
+  <text class="step-sub" x="626" y="376">Process exits → 0 MB idle RAM</text>
+</svg>

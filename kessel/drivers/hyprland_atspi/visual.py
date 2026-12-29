@@ -337,7 +337,7 @@ def click_xy_wl(
         if hasattr(p, "nudge"):
             p.nudge()
             hypr.move_cursor(x, y)
-            time.sleep(0.02)
+            time.sleep(0.08)  # let GTK3/wxWidgets submenus register pointer_enter before button press
         p.click(button, click_count)
 
     path, err = _with_pointer("click_xy", delivery_mode, pointer_factory, _do_click, wlr_factory=wlr_factory)
