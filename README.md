@@ -75,8 +75,8 @@ Measured on the same ThinkPad (Omarchy / Hyprland) with **Claude Sonnet 5.6**, 4
 | Calculator (`42 × 7`) | `24.7 s · 6.5 calls · 193k tok · $0.047` | `21.4 s · 5.5 calls · 175k tok · $0.088` |
 | Multi-window (`omacalc` + `omawrite`) | **`57.5 s · 9.5 calls · 281k tok · $0.107`** | `73.9 s · 18.0 calls · 568k tok · $0.178` |
 | 3 Webs → Wikipedia → `omawrite` (CDP) | **`60.1 s · 9.0 calls · 348k tok · $0.171`** *(best: 30.4 s)* | `78.8 s · 10.5 calls · 331k tok · $0.140` |
-| OrcaSlicer 3D (`3DBenchy` + slice) | `77.0 s · 20.5 calls · 669k tok · $0.263` | `71.6 s · 13.5 calls · 444k tok · $0.174` |
-| **Overall mean (8 runs each)** | **`54.8 s · 11.4 calls · 373k tok · $0.147`** | `61.4 s · 11.9 calls · 379k tok · $0.145` |
+| OrcaSlicer 3D (`3DBenchy` + slice) | **`76.6 s · 15.5 calls · 591k tok · $0.233`** | `77.6 s · 13.5 calls · 416k tok · $0.191` |
+| **Overall mean (8 runs each)** | **`54.7 s · 10.1 calls · 353k tok · $0.140`** | `62.9 s · 11.9 calls · 372k tok · $0.149` |
 
 ## Quick Start
 
