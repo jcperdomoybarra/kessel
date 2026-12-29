@@ -43,7 +43,7 @@ from kessel.adapters.mcp.launch import (find_secret_prompt, is_secret_prompt, no
                                         prompt_note, prompt_only_message, resolve_launch_command, spawn_detached)
 from kessel.core import cdp as cdp_mod
 from kessel.core import textmatch
-from kessel.core.engine import KesselEngine
+from kessel.core.engine import APP_UNRESPONSIVE, KesselEngine
 from kessel.core.safety import StaleElementError, confirmation_token, is_answer, judged_by_screen
 from kessel.core.textmatch import normalize_text
 from kessel.core.types import ActionResult, Element, Rect, Snapshot, Window
@@ -1750,7 +1750,7 @@ class MtpRunner:
 
     def _click_element(self, el: Element, point: tuple[float, float], a: dict[str, Any]) -> str | None:
         """Real click on a cell / icon; None when it changed since the snapshot (OCR takes over)."""
-        if not self.engine.driver.verify_element_fresh(el)[0]:
+        if not self._still_there(el):
             return None
         self._require_foreground("click_text", a["delivery_mode"])
         self._ensure_focus()
@@ -1761,6 +1761,15 @@ class MtpRunner:
         self.ctx.screen_dirty = True
         self.ctx.had_action = True
         return f"clicked [{el.index}] '{el.label}' (structured){popup}"
+
+    def _still_there(self, el: Element) -> bool:
+        """Is ``el`` unchanged? Raises for an app that does not answer: its window is frozen, so neither the
+        control nor what OCR sees there may be clicked."""
+        fresh, why = self.engine.driver.verify_element_fresh(el)
+        if why == APP_UNRESPONSIVE:
+            raise StepError("app_unresponsive", (
+                f"The app is not answering; '{el.label}' was not clicked. Retry in a moment."))
+        return fresh
 
     def _remember(self, key: str, hit: dict[str, Any]) -> None:
         if not self.ctx.size:
@@ -1840,6 +1849,8 @@ class MtpRunner:
                 point = self._pointer_point(el)
                 if point and (done := self._click_element(el, point, a)):
                     return done
+                if point is None:
+                    self._still_there(el)
                 self.ctx.screen_dirty = True  # moved, covered or out of view: only what is seen may be clicked
                 return self._click_ocr(a, match, app, anchor_key, had_anchor)
             # press is a plain left click: a right or double click on a header / menu goes to the pointer too
@@ -1848,6 +1859,8 @@ class MtpRunner:
                 point = None if self.ctx.screen_dirty else self._pointer_point(el)
                 if point and (done := self._click_element(el, point, a)):
                     return done
+                if point is None:
+                    self._still_there(el)
                 self.ctx.screen_dirty = True  # it moved or vanished: look again
                 return self._click_ocr(a, match, app, anchor_key, had_anchor)
             snap = self.ctx.last_snapshot

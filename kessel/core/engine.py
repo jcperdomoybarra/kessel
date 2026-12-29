@@ -32,6 +32,8 @@ Fence = Callable[[], None] | None
 VISUAL_FALLBACK_NOTE = (
     "The app did not expose accessible controls; a visual capture was used instead."
 )
+# ``verify_element_fresh`` reason for a D-Bus timeout: the element may well be there, so never look for it elsewhere
+APP_UNRESPONSIVE = "the app is not answering"
 
 
 def _fail(action: str, code: str, message: str, delivery_mode: str = "background") -> ActionResult:
@@ -318,6 +320,12 @@ class KesselEngine:
             return None, _fail(action, "stale_element", str(exc), delivery_mode)
         verifier = self.cdp if self.is_cdp_element(element) else self.driver
         fresh, reason = verifier.verify_element_fresh(element)
+        if reason == APP_UNRESPONSIVE:
+            return None, _fail(
+                action, "app_unresponsive",
+                f"The app is not answering; nothing was sent to '{element.label}'. Retry in a moment.",
+                delivery_mode,
+            )
         if not fresh:
             return None, _fail(
                 action, "stale_element",
@@ -442,9 +450,10 @@ class KesselEngine:
         return None
 
     def _prompt_gate(self, action: str, delivery_mode: str) -> ActionResult | None:
-        """Refuse keystrokes while the password prompt a launch saw is open: it takes the keyboard, so they would
-        land in it even with the app focused. Lists windows only after such a launch."""
-        if not self.secret_prompt or delivery_mode != "foreground":
+        """Refuse input while the password prompt a launch saw is open: it takes the keyboard, so keys would land
+        in it even with the app focused, and a background fill may type them too. Lists windows only after such a
+        launch."""
+        if not self.secret_prompt:
             return None
         win = next((w for w in self.driver.list_windows() if w.on_screen and w.app == self.secret_prompt), None)
         if win is None:

@@ -15,6 +15,7 @@ from ...core.types import ActionResult, DoctorCheck, Element, MediaState, Snapsh
 from ..linux_common import wayland_input as wl
 from ..linux_common.atspi import AtspiClient
 from ..linux_common.atspi_actions import press_atspi
+from ..linux_common.atspi_focus import non_text_focus, read_dialog, select_all_keys
 from ..linux_common.doctor import check_accessibility_env, check_pillow, check_uinput
 from ..linux_common.mpris import MprisClient
 from ..linux_common.uinput import UinputAbsPointer, UinputKeyboard
@@ -95,6 +96,18 @@ class KdeWaylandDriver(OSDriver):
 
     def focus_window(self, window_id: str) -> ActionResult:
         return self.kwin.focus_window(window_id)
+
+    def close_window(self, window_id: str) -> ActionResult:
+        return self.kwin.close_window(window_id)
+
+    def select_all_keys(self, window: Window) -> tuple[str | None, str]:
+        return select_all_keys(self.atspi, window)
+
+    def non_text_focus(self, window: Window) -> tuple[str, str] | None:
+        return non_text_focus(self.atspi, window)
+
+    def read_dialog(self, window: Window):
+        return read_dialog(self.atspi, window)
 
     # -- snapshots ---------------------------------------------------------
     def inspect(

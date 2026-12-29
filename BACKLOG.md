@@ -23,27 +23,27 @@ Nada de esto bloquea v1.0.0.
   - [~] Lectura de ventanas grandes de Qt (hasta 3,2 s) y el clic de 13,7 s *(optimizado D-Bus/PID/Parent/timeouts; falta reproducir en vivo)*
   - [x] Espera de pantalla quieta (siempre 1,7 a 2,7 s)
   - [x] Abrir Electron (4 a 12 s) y la espera agotada del Analizador de disco
-- [~] 38 Electron: sin controles por defecto
+- [x] 38 Electron: sin controles por defecto
   - [x] Pedir la accesibilidad de Chromium al abrir (solo apps Electron; un navegador se abre sin el indicador)
   - [x] Interruptores sin nombre; comprobar texto también en los controles
-  - [~] Primera escritura en segundo plano *(paridad en Hyprland + verificación `shows_written()` en X11/Hyprland; falta prueba en vivo con Electron)*
+  - [x] Primera escritura en segundo plano *(paridad en Hyprland + `shows_written()` en X11/Hyprland; verificado en vivo en Hyprland en 0,35 s)*
 - [x] 40 Avisos falsos y textos mal elegidos
   - [x] «Fallido» cuando sí abrió el aviso (Qt)
   - [x] Trozos de texto de la imagen en vez del control exacto
   - [x] Listas y casillas sin leer; mensajes engañosos
-- [ ] 13 Otros escritorios (KDE y GNOME: implementados y con pruebas unitarias, falta QA en vivo)
+- [~] 13 Otros escritorios (KDE y GNOME: implementados, paridad v1.1 completa y 96 tests unitarios; falta QA en vivo)
   - [ ] KDE
   - [ ] GNOME
-- [ ] 18 Kessel para Windows
+- [~] 18 Kessel para Windows
   - [ ] Preparar la máquina virtual de Windows
-  - [ ] Leer ventanas y controles
-  - [ ] Pulsar y escribir
+  - [~] Leer ventanas y controles *(driver `windows_uia` implementado con 38 tests unitarios con fakes; falta prueba en Windows real)*
+  - [~] Pulsar y escribir *(Invoke/Toggle/Selection/Value + teclado con `shows_written()`; falta prueba en Windows real)*
   - [ ] Pruebas con aplicaciones reales
 - [ ] 19 Webs 3D en la pantalla del bot
   - [ ] Ver si se le puede dar acceso a la GPU
   - [ ] Probar con una web 3D real
-- [ ] 20 Hyprland de pruebas desechable (aparcado)
-  - [ ] Averiguar si arranca sin pantalla
+- [~] 20 Hyprland de pruebas desechable (bloqueado por Aquamarine sin DRM)
+  - [x] Averiguar si arranca sin pantalla *(Hyprland 0.57.2 / Aquamarine 0.16 aborta con `CBackend::create() failed!` sin DRM propio; harness listo en `tests/e2e/headless_hyprland.py`)*
   - [ ] Abrir una ventana y manejarla con Kessel
   - [ ] Repetir los 25 lotes de comparación
 - [ ] Optimizaciones de velocidad (ver tarea 34)

@@ -1,0 +1,394 @@
+"""UI Automation: a lazy ``comtypes`` backend and the platform-neutral mapping to Kessel elements.
+
+``UiaClient`` only talks to a backend object with the public methods of :class:`ComtypesUiaBackend`
+(``read_tree``, ``refresh``, ``invoke``...), so tests replace the backend.
+"""
+
+from __future__ import annotations
+
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from ...core.types import Element, Rect
+from .win32 import Monitor
+
+# control type ids
+BUTTON, CALENDAR, CHECK_BOX, COMBO_BOX, EDIT, HYPERLINK, IMAGE, LIST_ITEM, LIST, MENU = range(50000, 50010)
+MENU_BAR, MENU_ITEM, PROGRESS_BAR, RADIO_BUTTON, SCROLL_BAR, SLIDER, SPINNER, STATUS_BAR = range(50010, 50018)
+TAB, TAB_ITEM, TEXT, TOOL_BAR, TOOL_TIP, TREE, TREE_ITEM, CUSTOM, GROUP, THUMB = range(50018, 50028)
+DATA_GRID, DATA_ITEM, DOCUMENT, SPLIT_BUTTON, WINDOW, PANE, HEADER, HEADER_ITEM = range(50028, 50036)
+TABLE, TITLE_BAR, SEPARATOR = range(50036, 50039)
+
+# control type -> role name (aligned with kessel.core.safety._ACTIONABLE_ROLES)
+ROLE_NAMES: dict[int, str] = {
+    BUTTON: "button", SPLIT_BUTTON: "button", CHECK_BOX: "check box", RADIO_BUTTON: "radio button",
+    HYPERLINK: "link", MENU_ITEM: "menu item", MENU: "menu", TAB_ITEM: "tab", LIST_ITEM: "list item",
+    COMBO_BOX: "combo box", TREE_ITEM: "tree item", DATA_ITEM: "table cell", HEADER_ITEM: "column header",
+    EDIT: "entry", DOCUMENT: "document text", TEXT: "label", SLIDER: "slider", SPINNER: "spin button",
+    IMAGE: "image", CALENDAR: "calendar", LIST: "list", MENU_BAR: "menu bar", PROGRESS_BAR: "progress bar",
+    SCROLL_BAR: "scroll bar", STATUS_BAR: "status bar", TAB: "tab list", TOOL_BAR: "tool bar",
+    TOOL_TIP: "tool tip", TREE: "tree", CUSTOM: "custom", GROUP: "group", THUMB: "thumb",
+    DATA_GRID: "table", WINDOW: "window", PANE: "panel", HEADER: "header", TABLE: "table",
+    TITLE_BAR: "title bar", SEPARATOR: "separator",
+}
+CLICKABLE_ROLES = frozenset({
+    "button", "check box", "radio button", "link", "menu item", "menu", "tab", "list item", "combo box",
+    "tree item", "table cell", "column header", "icon",
+})
+TEXT_FIELD_ROLES = frozenset({"entry", "password text", "document text", "combo box", "spin button"})
+_LISTED_ROLES = CLICKABLE_ROLES | TEXT_FIELD_ROLES | {"slider"}
+PRESS_PATTERNS = frozenset({"invoke", "toggle", "selection_item"})
+
+LABEL_LIMIT, VALUE_LIMIT, NODE_LIMIT, WALK_DEADLINE = 120, 500, 4000, 5.0
+_STATE_SYSTEM_DEFAULT = 0x100
+
+# property ids
+_P_BOUNDS, _P_CONTROL_TYPE, _P_NAME, _P_HAS_FOCUS, _P_FOCUSABLE, _P_ENABLED = 30001, 30003, 30005, 30008, 30009, 30010
+_P_AUTOMATION_ID, _P_CLASS_NAME, _P_HELP_TEXT, _P_PASSWORD, _P_OFFSCREEN = 30011, 30012, 30013, 30019, 30022
+_P_TOGGLE_STATE, _P_VALUE, _P_READ_ONLY, _P_SELECTED, _P_LEGACY_STATE = 30086, 30045, 30046, 30079, 30096
+# pattern name -> "is available" property id
+_P_AVAILABLE = {
+    "expand_collapse": 30028, "invoke": 30031, "scroll_item": 30035, "selection_item": 30036,
+    "toggle": 30041, "value": 30043,
+}
+_PROPERTIES = (
+    _P_BOUNDS, _P_CONTROL_TYPE, _P_NAME, _P_HAS_FOCUS, _P_FOCUSABLE, _P_ENABLED, _P_AUTOMATION_ID,
+    _P_CLASS_NAME, _P_HELP_TEXT, _P_PASSWORD, _P_OFFSCREEN, _P_TOGGLE_STATE, _P_VALUE, _P_READ_ONLY,
+    _P_SELECTED, _P_LEGACY_STATE, *_P_AVAILABLE.values(),
+)
+# pattern name -> (pattern id, interface)
+_PATTERNS = {
+    "invoke": (10000, "IUIAutomationInvokePattern"),
+    "value": (10002, "IUIAutomationValuePattern"),
+    "expand_collapse": (10005, "IUIAutomationExpandCollapsePattern"),
+    "selection_item": (10010, "IUIAutomationSelectionItemPattern"),
+    "text": (10014, "IUIAutomationTextPattern"),
+    "toggle": (10015, "IUIAutomationTogglePattern"),
+    "scroll_item": (10017, "IUIAutomationScrollItemPattern"),
+}
+_HRESULTS = {
+    0x80131505: "timeout",  # UIA_E_TIMEOUT
+    0x80040201: "gone",  # UIA_E_ELEMENTNOTAVAILABLE
+    0x80040200: "disabled",  # UIA_E_ELEMENTNOTENABLED
+    0x80040204: "not_supported",  # UIA_E_NOTSUPPORTED
+}
+
+
+class UiaError(Exception):
+    """``kind``: ``timeout``, ``gone``, ``disabled``, ``not_supported``, ``unavailable`` or ``failed``."""
+
+    def __init__(self, kind: str, message: str = "") -> None:
+        super().__init__(message or kind)
+        self.kind = kind
+
+
+@dataclass
+class UiaNode:
+    ref: Any
+    control_type: int
+    name: str = ""
+    automation_id: str = ""
+    class_name: str = ""
+    help_text: str = ""
+    value: str = ""
+    rect: tuple[float, float, float, float] | None = None  # x, y, w, h in screen pixels
+    enabled: bool = True
+    offscreen: bool = False
+    focused: bool = False
+    focusable: bool = False
+    password: bool = False
+    patterns: frozenset[str] = frozenset()
+    toggle_state: int | None = None
+    selected: bool | None = None
+    read_only: bool = False
+    is_default: bool = False
+
+
+def _load_comtypes() -> tuple[Any, Any]:
+    if sys.platform != "win32":
+        raise ImportError(f"UI Automation is Windows only (this is {sys.platform})")
+    if "comtypes" not in sys.modules:
+        sys.coinit_flags = 0  # multithreaded apartment: elements are used from whichever thread calls next
+    import comtypes.client
+
+    module = comtypes.client.GetModule("UIAutomationCore.dll")
+    return comtypes.client.CreateObject(module.CUIAutomation, interface=module.IUIAutomation), module
+
+
+class ComtypesUiaBackend:
+    """UI Automation through ``comtypes``; ``loader`` returns ``(IUIAutomation, typelib module)``."""
+
+    def __init__(self, loader: Callable[[], tuple[Any, Any]] | None = None) -> None:
+        self._loader = loader or _load_comtypes
+        self._loaded: tuple[Any, Any, Any] | None = None  # (automation, module, cache request)
+        self.error = ""
+
+    @property
+    def available(self) -> bool:
+        try:
+            self._load()
+        except UiaError:
+            return False
+        return True
+
+    def _load(self) -> tuple[Any, Any, Any]:
+        if self._loaded is None:
+            try:
+                automation, module = self._loader()
+                cache = automation.CreateCacheRequest()
+                for prop in _PROPERTIES:
+                    cache.AddProperty(prop)
+            except Exception as e:  # ImportError, OSError, COMError: all mean "no UI Automation here"
+                self.error = str(e) or type(e).__name__
+                raise UiaError("unavailable", self.error) from e
+            self._loaded = automation, module, cache
+        return self._loaded
+
+    def _call(self, fn: Callable[[], Any]) -> Any:
+        try:
+            return fn()
+        except UiaError:
+            raise
+        except Exception as e:  # comtypes.COMError carries a signed ``hresult``
+            hresult = getattr(e, "hresult", None)
+            kind = _HRESULTS.get(hresult & 0xFFFFFFFF, "failed") if isinstance(hresult, int) else "failed"
+            raise UiaError(kind, str(e) or kind) from e
+
+    # -- reading -----------------------------------------------------------
+    def _node(self, element: Any) -> UiaNode:
+        get = element.GetCachedPropertyValue
+        patterns = frozenset(name for name, prop in _P_AVAILABLE.items() if get(prop) is True)
+        control_type = int(get(_P_CONTROL_TYPE) or 0)
+        password = bool(get(_P_PASSWORD))
+        box = get(_P_BOUNDS)
+        rect = None
+        if box is not None and len(box) == 4 and box[2] > 0 and box[3] > 0:
+            rect = tuple(float(v) for v in box)
+        value = get(_P_VALUE) if "value" in patterns and not password else ""
+        toggle = get(_P_TOGGLE_STATE) if "toggle" in patterns else None
+        legacy = get(_P_LEGACY_STATE)
+        return UiaNode(
+            ref=element, control_type=control_type, name=str(get(_P_NAME) or ""),
+            automation_id=str(get(_P_AUTOMATION_ID) or ""), class_name=str(get(_P_CLASS_NAME) or ""),
+            help_text=str(get(_P_HELP_TEXT) or ""), value=value if isinstance(value, str) else "",
+            rect=rect, enabled=bool(get(_P_ENABLED)), offscreen=bool(get(_P_OFFSCREEN)),
+            focused=bool(get(_P_HAS_FOCUS)), focusable=bool(get(_P_FOCUSABLE)), password=password,
+            patterns=patterns, toggle_state=toggle if isinstance(toggle, int) else None,
+            selected=bool(get(_P_SELECTED)) if "selection_item" in patterns else None,
+            read_only=bool(get(_P_READ_ONLY)) if "value" in patterns else False,
+            is_default=isinstance(legacy, int) and bool(legacy & _STATE_SYSTEM_DEFAULT),
+        )
+
+    def read_tree(self, hwnd: int, max_nodes: int = NODE_LIMIT) -> tuple[list[UiaNode], bool]:
+        """Control view of a window in document order (the window first) and whether it was cut short."""
+        automation, _, cache = self._load()
+        root = self._call(lambda: automation.ElementFromHandleBuildCache(hwnd, cache))
+        walker = self._call(lambda: automation.ControlViewWalker)
+        nodes: list[UiaNode] = []
+        stack, truncated = [root], False
+        deadline = time.monotonic() + WALK_DEADLINE
+        while stack:
+            if len(nodes) >= max_nodes or time.monotonic() > deadline:
+                truncated = True
+                break
+            element = stack.pop()
+            try:
+                nodes.append(self._call(lambda: self._node(element)))
+                children = []
+                child = self._call(lambda: walker.GetFirstChildElementBuildCache(element, cache))
+                while child:  # a NULL COM pointer is falsy
+                    children.append(child)
+                    if len(children) >= max_nodes or time.monotonic() > deadline:
+                        truncated = True
+                        break
+                    child = self._call(lambda: walker.GetNextSiblingElementBuildCache(child, cache))
+                stack.extend(reversed(children))
+            except UiaError as e:
+                if element is root or e.kind == "timeout":
+                    raise
+        return nodes, truncated
+
+    def refresh(self, ref: Any) -> UiaNode | None:
+        """The element as it is now, or ``None`` if it no longer exists."""
+        cache = self._load()[2]
+        try:
+            return self._call(lambda: self._node(ref.BuildUpdatedCache(cache)))
+        except UiaError as e:
+            if e.kind == "gone":
+                return None
+            raise
+
+    # -- patterns ----------------------------------------------------------
+    def _pattern(self, ref: Any, name: str) -> Any:
+        module = self._load()[1]
+        pattern_id, interface = _PATTERNS[name]
+        unknown = self._call(lambda: ref.GetCurrentPattern(pattern_id))
+        if not unknown:
+            raise UiaError("not_supported", f"the control has no {name} pattern")
+        return self._call(lambda: unknown.QueryInterface(getattr(module, interface)))
+
+    def invoke(self, ref: Any) -> None:
+        pattern = self._pattern(ref, "invoke")
+        self._call(pattern.Invoke)
+
+    def toggle(self, ref: Any) -> None:
+        pattern = self._pattern(ref, "toggle")
+        self._call(pattern.Toggle)
+
+    def select(self, ref: Any) -> None:
+        pattern = self._pattern(ref, "selection_item")
+        self._call(pattern.Select)
+
+    def expand_collapse(self, ref: Any) -> None:
+        pattern = self._pattern(ref, "expand_collapse")
+        collapsed = self._call(lambda: pattern.CurrentExpandCollapseState) == 0
+        self._call(pattern.Expand if collapsed else pattern.Collapse)
+
+    def scroll_into_view(self, ref: Any) -> None:
+        pattern = self._pattern(ref, "scroll_item")
+        self._call(pattern.ScrollIntoView)
+
+    def set_value(self, ref: Any, text: str) -> None:
+        pattern = self._pattern(ref, "value")
+        self._call(lambda: pattern.SetValue(text))
+
+    def get_value(self, ref: Any) -> str:
+        """Text of a field through ValuePattern, else TextPattern; never of a password."""
+        if self._call(lambda: ref.GetCurrentPropertyValue(_P_PASSWORD)):
+            raise UiaError("not_supported", "password fields are not read")
+        try:
+            pattern = self._pattern(ref, "value")
+            return self._call(lambda: str(pattern.CurrentValue or ""))
+        except UiaError as e:
+            if e.kind != "not_supported":
+                raise
+        document = self._pattern(ref, "text")
+        return self._call(lambda: str(document.DocumentRange.GetText(-1) or ""))
+
+    def set_focus(self, ref: Any) -> None:
+        self._call(ref.SetFocus)
+
+    def has_focus(self, ref: Any) -> bool:
+        return bool(self._call(lambda: ref.GetCurrentPropertyValue(_P_HAS_FOCUS)))
+
+
+def to_rect(box: tuple[float, float, float, float], monitors: list[Monitor]) -> Rect:
+    """Screen ``(x, y, w, h)`` -> monitor-relative :class:`Rect` that keeps the screen box."""
+    x, y, w, h = box
+    cx, cy = x + w / 2, y + h / 2
+    monitor = next((m for m in monitors if m.x <= cx < m.x + m.w and m.y <= cy < m.y + m.h), None)
+    monitor = monitor or next((m for m in monitors if m.primary), None)
+    ox, oy, name = (monitor.x, monitor.y, monitor.name) if monitor else (0, 0, "")
+    return Rect(x - ox, y - oy, w, h, monitor=name, global_rect=(x, y, w, h))
+
+
+def role_of(node: UiaNode) -> str:
+    """Role name; a generic control that can be pressed becomes ``button`` so RiskGuard judges it."""
+    role = ROLE_NAMES.get(node.control_type, "custom")
+    if role in CLICKABLE_ROLES or node.control_type in (EDIT, DOCUMENT):
+        return role
+    focusable = node.focusable and (
+        node.control_type in (CUSTOM, IMAGE) or (node.control_type in (PANE, GROUP, TEXT) and bool(node.name))
+    )
+    if node.patterns & PRESS_PATTERNS or focusable:
+        return "icon" if node.control_type == IMAGE else "button"
+    return role
+
+
+class UiaClient:
+    def __init__(self, backend: Any = None) -> None:
+        self.backend = backend or ComtypesUiaBackend()
+
+    @property
+    def available(self) -> bool:
+        return self.backend.available
+
+    @property
+    def error(self) -> str:
+        return self.backend.error
+
+    def inspect(
+        self, hwnd: int, window_id: str, monitors: list[Monitor], *, seen_only: bool = True, max_elements: int = 200
+    ) -> tuple[list[Element], bool]:
+        nodes, truncated = self.backend.read_tree(hwnd)
+        elements: list[Element] = []
+        for node in nodes[1:]:  # the first node is the window itself
+            role = role_of(node)
+            name = " ".join(node.name.split())
+            if role not in _LISTED_ROLES and not (role == "label" and name):
+                continue
+            if node.control_type == MENU and not node.patterns & (PRESS_PATTERNS | {"expand_collapse"}):
+                continue  # an open menu's container, not something to press
+            if seen_only and (node.offscreen or node.rect is None):
+                continue
+            if len(elements) >= max_elements:
+                return elements, True
+            elements.append(self._element(len(elements) + 1, node, role, window_id, monitors))
+        return elements, truncated
+
+    def _element(
+        self, index: int, node: UiaNode, role: str, window_id: str, monitors: list[Monitor]
+    ) -> Element:
+        if node.password:
+            role = "password text"
+        label = " ".join((node.name.strip() or node.help_text).split())[:LABEL_LIMIT]
+        states = [word for word, on in (
+            ("disabled", not node.enabled), ("checked", node.toggle_state == 1),
+            ("selected", bool(node.selected)), ("focused", node.focused),
+        ) if on]
+        attributes: dict[str, Any] = {
+            "window_id": window_id, "control_type": node.control_type, "name": node.name,
+            "patterns": sorted(node.patterns),
+        }
+        if node.automation_id:
+            attributes["automation_id"] = node.automation_id
+        if node.class_name:
+            attributes["class_name"] = node.class_name
+        if states:
+            attributes["states"] = states
+        if not label:
+            attributes["unnamed"] = True
+        if node.control_type in (EDIT, DOCUMENT, COMBO_BOX) and "value" in node.patterns and not node.read_only:
+            attributes["editable"] = True
+        return Element(
+            index=index, role=role, label=label, value="" if node.password else node.value[:VALUE_LIMIT],
+            rect=to_rect(node.rect, monitors) if node.rect else None, native_ref=node.ref, attributes=attributes,
+        )
+
+    def verify_fresh(self, element: Element) -> tuple[bool, str]:
+        if element.native_ref is None:
+            return False, "the element has no UI Automation reference"
+        try:
+            node = self.backend.refresh(element.native_ref)
+        except UiaError as e:
+            return False, f"the control could not be read ({e})"
+        if node is None:
+            return False, "the control no longer exists"
+        if node.control_type != element.attributes.get("control_type"):
+            return False, "its role changed"
+        if node.name != element.attributes.get("name"):
+            return False, f"its name changed to {node.name!r}"
+        return True, ""
+
+    def read_dialog(self, hwnd: int) -> tuple[list[tuple[str, bool, bool]], bool, list[str]] | None:
+        """``([(label, focused, default) of each button], something has the focus, texts)``; None if unreadable."""
+        try:
+            nodes, truncated = self.backend.read_tree(hwnd)
+        except UiaError:
+            return None
+        if not nodes or truncated:
+            return None
+        buttons, texts, focused = [], [], False
+        for node in nodes[1:]:
+            if node.offscreen:
+                continue
+            focused = focused or node.focused
+            label = " ".join((node.name or node.help_text).split())
+            if node.control_type in (BUTTON, SPLIT_BUTTON):
+                buttons.append((label, node.focused, node.is_default))
+            elif node.control_type == TEXT and label:
+                texts.append(label)
+        return buttons, focused, texts

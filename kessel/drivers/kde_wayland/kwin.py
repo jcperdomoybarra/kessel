@@ -208,6 +208,17 @@ def build_focus_script(window_id: str, token: str = "") -> str:
     return _wrap(token, body)
 
 
+def build_close_script(window_id: str, token: str = "") -> str:
+    """JS that asks KWin to close the window (like its close button)."""
+    body = (
+        f"var WID = {_js(str(window_id))};\n{_FIND}"
+        "if (!target) { out = {ok: false, error: 'not_found'}; } else {\n"
+        "  target.closeWindow(); out = {ok: true};\n"
+        "}\n"
+    )
+    return _wrap(token, body)
+
+
 def build_move_script(window_id: str, workspace: str, follow: bool = False, token: str = "") -> str:
     """JS that moves the window to a virtual desktop (1-based number, name, or ``all``)."""
     body = (
@@ -347,6 +358,12 @@ class KWinClient:
         return self._action(
             "focus_window", "focus_failed", window_id,
             lambda t: build_focus_script(window_id, t), f"Focused {window_id}",
+        )
+
+    def close_window(self, window_id: str) -> ActionResult:
+        return self._action(
+            "close_window", "close_failed", window_id,
+            lambda t: build_close_script(window_id, t), f"Closed {window_id}",
         )
 
     def move_window(self, window_id: str, workspace: str, follow: bool = False) -> ActionResult:

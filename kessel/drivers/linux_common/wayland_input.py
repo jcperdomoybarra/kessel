@@ -25,6 +25,7 @@ from .atspi_actions import (
     has_atspi_focus,
     norm_text,
     read_element_text,
+    shows_written,
     top_window_name,
     try_set_text_contents,
 )
@@ -396,6 +397,7 @@ def fill(
             message="Text is Unicode/multiline and wl-copy is not available; the field was not touched.",
         )
     path, typed, got, ok = ("wl_paste" if paste else "uinput"), False, "", False
+    before = read_element_text(atspi, obj)
     try:
         with (keyboard_factory or UinputKeyboard)() as kb:
             kb.send_combo("ctrl+a")
@@ -418,11 +420,10 @@ def fill(
             message=f"/dev/uinput is not accessible ({e}); no keys sent.",
         )
     if typed:
-        want, end = norm_text(text), time.perf_counter() + PASTE_POLL
+        end = time.perf_counter() + PASTE_POLL
         while True:
             got = read_element_text(atspi, obj)
-            seen = norm_text(got)
-            if (want in seen) if want else not seen:  # a web field may reflow spaces
+            if shows_written(got, text, before):  # the old text must be gone: lost clear/keys do not count
                 ok = True
                 break
             if time.perf_counter() >= end:

@@ -18,6 +18,7 @@ from ...core.types import ActionResult, DoctorCheck, Element, MediaState, Snapsh
 from ..linux_common import wayland_input as wl
 from ..linux_common.atspi import AtspiClient
 from ..linux_common.atspi_actions import press_atspi
+from ..linux_common.atspi_focus import non_text_focus, read_dialog, select_all_keys
 from ..linux_common.doctor import check_pillow, check_uinput
 from ..linux_common.mpris import MprisClient
 from ..linux_common.uinput import UinputAbsPointer, UinputKeyboard
@@ -119,6 +120,27 @@ class GnomeWaylandDriver(OSDriver):
 
     def focus_window(self, window_id: str) -> ActionResult:
         return self.mutter.focus_window(window_id, self.atspi)
+
+    def close_window(self, window_id: str) -> ActionResult:
+        if self.mutter.has_window_calls() and str(window_id).isdigit():
+            return self.mutter.close_window(window_id)
+        # window-calls is optional: without it (or for an AT-SPI-only id) use the keyboard fallback.
+        focused = self.focus_window(window_id)
+        if not focused.ok:
+            return focused
+        res = self.keys("alt+f4", delivery_mode="foreground")
+        if res.ok:
+            res.action = "close_window"
+        return res
+
+    def select_all_keys(self, window: Window) -> tuple[str | None, str]:
+        return select_all_keys(self.atspi, window)
+
+    def non_text_focus(self, window: Window) -> tuple[str, str] | None:
+        return non_text_focus(self.atspi, window)
+
+    def read_dialog(self, window: Window):
+        return read_dialog(self.atspi, window)
 
     # -- snapshots ---------------------------------------------------------
     def inspect(

@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
+from ...core.engine import APP_UNRESPONSIVE
 from ...core.types import Element, Rect, Snapshot, Window
 
 try:  # pure helpers must stay importable where gi is missing (e.g. the 3.11 venv)
@@ -318,6 +319,7 @@ MapRect = Callable[[Any, Any], Rect | None]
 
 class AtspiClient:
     screen_coords = False  # True when AT-SPI screen extents are the real screen's (X11, not Wayland)
+    timeouts = 0  # calls of ``many`` that got no reply, ever: ``timed_out`` only covers the last batch
 
     def __init__(self) -> None:
         self.bus = None
@@ -383,7 +385,9 @@ class AtspiClient:
             try:
                 out[i] = bus.call_finish(res).unpack()
             except GLib.Error as e:
-                self.timed_out = self.timed_out or _timed_out(e)
+                if _timed_out(e):
+                    self.timed_out = True
+                    self.timeouts += 1
             left[0] -= 1
             if not left[0]:
                 loop.quit()
@@ -1776,6 +1780,18 @@ class AtspiClient:
 
     # -- freshness ---------------------------------------------------------
     def verify_fresh(self, element: Element) -> tuple[bool, str]:
+        """``(False, APP_UNRESPONSIVE)`` if any read got no reply: what is missing then says nothing about
+        the element."""
+        before = self.timeouts
+        try:
+            result = self._compare(element)
+        except GLIB_ERRORS as e:
+            if not _timed_out(e):
+                raise
+            return False, APP_UNRESPONSIVE
+        return (False, APP_UNRESPONSIVE) if self.timeouts != before else result
+
+    def _compare(self, element: Element) -> tuple[bool, str]:
         ref = element.native_ref
         if not ref or len(ref) != 2:
             return False, "element has no AT-SPI reference"

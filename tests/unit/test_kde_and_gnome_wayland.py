@@ -24,6 +24,7 @@ from kessel.drivers.kde_wayland import kwin
 from kessel.drivers.kde_wayland.kwin import (
     KWinClient,
     KWinError,
+    build_close_script,
     build_focus_script,
     build_list_script,
     build_move_script,
@@ -69,6 +70,10 @@ class FakeAtspi:
         ]
         self.text = ""
         self.calls = []
+        self.page_texts_result = []
+        self.page_texts_calls = []
+        self.fresh_result = (True, "")
+        self.fresh_calls = []
 
     def is_available(self):
         return (True, "AT-SPI bus ok (3 apps)") if self.available else (False, "AT-SPI bus unreachable: no bus")
@@ -79,8 +84,13 @@ class FakeAtspi:
     def list_accessible_windows(self):
         return list(self.windows)
 
+    def page_texts(self, window):
+        self.page_texts_calls.append(window)
+        return list(self.page_texts_result)
+
     def verify_fresh(self, element):
-        return True, ""
+        self.fresh_calls.append(element)
+        return self.fresh_result
 
     def inspect_window_mapped(self, window, *, map_rect=None, seen_only=True, max_elements=200):
         from kessel.core.types import Snapshot
@@ -304,6 +314,10 @@ class KWinParserTests(unittest.TestCase):
         self.assertIn("KESSEL_KWIN", lst)
         self.assertIn("workspace.activeWindow = target", build_focus_script(KATE_ID))
         self.assertIn(json.dumps(KATE_ID), build_focus_script(KATE_ID))
+        close = build_close_script(KATE_ID)
+        self.assertIn("target.closeWindow()", close)
+        self.assertIn("KESSEL_KWIN", close)
+        self.assertIn('"tok2"', build_close_script(KATE_ID, "tok2"))
         mv = build_move_script(KATE_ID, "2", True)
         self.assertIn("target.desktops = [dest]", mv)
         self.assertIn("FOLLOW = true", mv)
@@ -315,6 +329,7 @@ class KWinParserTests(unittest.TestCase):
         self.assertEqual(json.loads(lit), hostile)
         for script, benign in (
             (build_focus_script(hostile), build_focus_script("x")),
+            (build_close_script(hostile), build_close_script("x")),
             (build_move_script(hostile, hostile), build_move_script("x", "y")),
         ):
             self.assertIn(lit, script)
@@ -418,14 +433,21 @@ class KWinClientTests(unittest.TestCase):
         self.assertTrue(res.ok)
         self.assertIn('"Work"', bus.sources[-1])
         self.assertIn("FOLLOW = true", bus.sources[-1])
+        res = client.close_window(KATE_ID)
+        self.assertTrue(res.ok)
+        self.assertEqual((res.action, res.path), ("close_window", "kwin_script"))
+        self.assertIn("target.closeWindow()", bus.sources[-1])
+        self.assertIn(json.dumps(KATE_ID), bus.sources[-1])
         bus.payload = '{"ok": false, "error": "not_found"}'
         self.assertEqual(client.focus_window("{x}").code, "window_not_found")
+        self.assertEqual(client.close_window("{x}").code, "window_not_found")
         bus.payload = '{"ok": false, "error": "no_such_desktop"}'
         res = client.move_window(KATE_ID, "99")
         self.assertEqual(res.code, "move_failed")
         self.assertIn("no_such_desktop", res.message)
         bus.payload = "garbage"
         self.assertEqual(client.focus_window(KATE_ID).code, "focus_failed")
+        self.assertEqual(client.close_window(KATE_ID).code, "close_failed")
 
     def test_script_runner_injection_and_active_window(self):
         seen = []
@@ -460,7 +482,7 @@ class FakeKWin:
     def __init__(self, windows=None, box=BOX, available=True, active_error=False):
         self.windows = windows if windows is not None else [kate()]
         self.box, self.available, self.active_error = box, available, active_error
-        self.focused, self.moved = [], []
+        self.focused, self.moved, self.closed = [], [], []
 
     def is_available(self):
         return (True, "org.kde.KWin reachable on the session bus") if self.available else (
@@ -483,6 +505,10 @@ class FakeKWin:
     def move_window(self, window_id, workspace, follow=False):
         self.moved.append((window_id, workspace, follow))
         return ActionResult(True, "move_window", message=f"Moved {window_id} to workspace {workspace}")
+
+    def close_window(self, window_id):
+        self.closed.append(window_id)
+        return ActionResult(True, "close_window", path="kwin_script", message=f"Closed {window_id}")
 
     def desktop_box(self):
         return self.box
@@ -556,6 +582,40 @@ class KdeWindowTests(TestKdeRig):
         self.assertEqual(res.path, "atspi_action")
         self.assertIn((BUTTON, A + "Action", "DoAction"), self.fa.calls)
         self.assertEqual(self.kb.events, [])
+
+    def test_close_window_uses_native_kwin(self):
+        engine = self.rig()
+        res = engine.close_window("Doc")
+        self.assertTrue(res.ok)
+        self.assertEqual(res.path, "kwin_script")
+        self.assertEqual(self.fk.closed, [KATE_ID])
+        self.assertEqual((self.fk.focused, self.kb.events), ([], []))
+
+    def test_page_texts_and_verify_fresh_forward_to_atspi(self):
+        self.rig()
+        win = kate()
+        self.fa.page_texts_result = ["No Git", "Settings"]
+        self.assertEqual(self.engine.page_texts(win), ["No Git", "Settings"])
+        self.assertEqual(self.fa.page_texts_calls, [win])
+        element = Element(0, "button", "OK", native_ref=BUTTON)
+        self.fa.fresh_result = (False, "element moved")
+        self.assertEqual(self.driver.verify_element_fresh(element), (False, "element moved"))
+        self.assertEqual(self.fa.fresh_calls, [element])
+        self.fa.fresh_result = (True, "")
+        self.assertEqual(self.driver.verify_element_fresh(element), (True, ""))
+
+    def test_dialog_and_focus_helpers_forward_to_atspi(self):
+        self.rig()
+        win = kate()
+        with mock.patch.object(kde_driver, "select_all_keys", return_value=("ctrl+e", "")) as sel, \
+                mock.patch.object(kde_driver, "non_text_focus", return_value=("button", "OK")) as non_text, \
+                mock.patch.object(kde_driver, "read_dialog", return_value=(["OK"], True, ["¿Seguro?"])) as dialog:
+            self.assertEqual(self.engine.select_all_keys(win), ("ctrl+e", ""))
+            self.assertEqual(self.driver.non_text_focus(win), ("button", "OK"))
+            self.assertEqual(self.engine.dialog_texts(win), ["¿Seguro?"])
+        sel.assert_called_once_with(self.fa, win)
+        non_text.assert_called_once_with(self.fa, win)
+        dialog.assert_called_once_with(self.fa, win)
 
     def test_media_passthrough(self):
         self.rig()
@@ -674,6 +734,38 @@ class KdeFillTests(TestKdeRig):
         res = engine.fill(1,"hola", delivery_mode="foreground")
         self.assertFalse(res.ok)
         self.assertEqual((res.code, res.effect), ("not_verified", "suspected_noop"))
+
+    def test_fill_lost_clear_is_not_reported_as_written(self):
+        engine = self.rig(editable=False)
+        engine.inspect()
+        self.fa.text = "viejo "
+        send = self.kb.send_combo
+        self.kb.send_combo = lambda combo: None if combo == "backspace" else send(combo)
+        with mock.patch.object(wl, "PASTE_POLL", 0.02):
+            res = engine.fill(1, "hola", delivery_mode="foreground")
+        self.assertFalse(res.ok)
+        self.assertEqual((res.code, res.effect, res.readback), ("not_verified", "suspected_noop", "viejo hola"))
+
+    def test_fill_lost_keys_with_old_text_containing_target_is_not_written(self):
+        engine = self.rig(editable=False)
+        engine.inspect()
+        self.fa.text = "hola mundo"
+        self.kb.send_combo = lambda combo: self.kb.events.append(("combo", combo))
+        self.kb.type_ascii = lambda text: self.kb.events.append(("type", text))
+        with mock.patch.object(wl, "PASTE_POLL", 0.02):
+            res = engine.fill(1, "hola", delivery_mode="foreground")
+        self.assertFalse(res.ok)
+        self.assertEqual((res.code, res.readback), ("not_verified", "hola mundo"))
+
+    def test_fill_invisible_editor_marker_does_not_count_as_text(self):
+        engine = self.rig(editable=False)
+        engine.inspect()
+        self.fa.text = "\ufeff"  # rich editors keep their zero-width marker after clearing
+        self.kb.send_combo = lambda combo: self.kb.events.append(("combo", combo))
+        with mock.patch.object(wl, "PASTE_POLL", 0.02):
+            res = engine.fill(1, "", delivery_mode="foreground")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual((res.verified, res.readback), (True, "\ufeff"))
 
 
 class KdeRawInputTests(TestKdeRig):
@@ -927,7 +1019,7 @@ class FakeShellBus:
                 return (1, "")
         if " List" in text:
             return (0, json.dumps({"type": "s", "data": [self.windows_json]}))
-        if " Activate" in text or " MoveToWorkspace" in text:
+        if " Activate" in text or " MoveToWorkspace" in text or " Close" in text:
             return (0, "")
         if "GetCurrentState" in text:
             return (0, json.dumps({"type": "(ua(...))", "data": self.state})) if self.state else (1, "")
@@ -962,6 +1054,22 @@ class MutterClientTests(unittest.TestCase):
         self.assertTrue(res.ok)
         self.assertIn("follow is not supported", res.message)
         self.assertTrue(any(" ".join(a).endswith("Windows MoveToWorkspace uu 1001 2") for a in bus.calls))
+
+    def test_close_window_with_and_without_extension(self):
+        bus = FakeShellBus()
+        client = MutterClient(runner=bus)
+        res = client.close_window("1001")
+        self.assertTrue(res.ok)
+        self.assertEqual((res.action, res.path), ("close_window", "window_calls"))
+        self.assertIn("busctl --user --json=short call org.gnome.Shell /org/gnome/Shell/Extensions/Windows "
+                      "org.gnome.Shell.Extensions.Windows Close u 1001", [" ".join(a) for a in bus.calls])
+        self.assertEqual(client.close_window("abc").code, "close_failed")
+        failed = MutterClient(runner=FakeShellBus(fail=("Close",)))
+        self.assertEqual(failed.close_window("1001").code, "close_failed")
+        no_ext = MutterClient(runner=FakeShellBus(window_calls=False))
+        res = no_ext.close_window("1001")
+        self.assertEqual(res.code, "extension_required")
+        self.assertIn("window-calls", res.message)
 
     def test_window_calls_failures(self):
         client = MutterClient(runner=FakeShellBus(fail=("Activate", "MoveToWorkspace")))
@@ -1055,6 +1163,44 @@ class GnomeDriverTests(TestGnomeRig):
         self.fa.list_accessible_windows = mock.Mock(side_effect=RuntimeError("no bus"))
         self.assertEqual(self.driver.list_windows(), [])
 
+    def test_close_native_with_extension_and_fallback_without(self):
+        engine = self.rig(window_calls=True)
+        res = engine.close_window("1001")
+        self.assertTrue(res.ok)
+        self.assertEqual(res.path, "window_calls")
+        self.assertIn(" Close u 1001", [f" {' '.join(a)}" for a in self.bus.calls][-1])
+        self.assertEqual(self.kb.events, [])
+        engine = self.rig()  # zero-setup: focus + Alt+F4, like the engine fallback
+        res = engine.close_window("Doc")
+        self.assertTrue(res.ok)
+        self.assertEqual((res.action, self.kb.events), ("close_window", [("combo", "alt+f4")]))
+
+    def test_page_texts_and_verify_fresh_forward_to_atspi(self):
+        self.rig()
+        win = self.engine.list_windows()[0]
+        self.fa.page_texts_result = ["Visible page text"]
+        self.assertEqual(self.engine.page_texts(win), ["Visible page text"])
+        self.assertEqual(self.fa.page_texts_calls, [win])
+        element = Element(0, "button", "OK", native_ref=BUTTON)
+        self.fa.fresh_result = (False, "object no longer exists")
+        self.assertEqual(self.driver.verify_element_fresh(element), (False, "object no longer exists"))
+        self.assertEqual(self.fa.fresh_calls, [element])
+        self.fa.fresh_result = (True, "")
+        self.assertEqual(self.driver.verify_element_fresh(element), (True, ""))
+
+    def test_dialog_and_focus_helpers_forward_to_atspi(self):
+        self.rig()
+        win = self.engine.list_windows()[0]
+        with mock.patch.object(gnome_driver, "select_all_keys", return_value=("ctrl+e", "")) as sel, \
+                mock.patch.object(gnome_driver, "non_text_focus", return_value=("button", "OK")) as non_text, \
+                mock.patch.object(gnome_driver, "read_dialog", return_value=(["OK"], True, ["¿Seguro?"])) as dialog:
+            self.assertEqual(self.engine.select_all_keys(win), ("ctrl+e", ""))
+            self.assertEqual(self.driver.non_text_focus(win), ("button", "OK"))
+            self.assertEqual(self.engine.dialog_texts(win), ["¿Seguro?"])
+        sel.assert_called_once_with(self.fa, win)
+        non_text.assert_called_once_with(self.fa, win)
+        dialog.assert_called_once_with(self.fa, win)
+
     def test_inspect_and_press(self):
         engine = self.rig()
         snap = engine.inspect("Doc")
@@ -1085,6 +1231,49 @@ class GnomeDriverTests(TestGnomeRig):
         engine.inspect("Doc")
         self.assertEqual(engine.fill(1,"hola", delivery_mode="foreground").code, "focus_failed")
         self.assertEqual(self.kb.events, [])
+
+    def test_fill_lost_clear_on_paste_is_not_reported_as_written(self):
+        engine = self.rig(editable=False)
+        engine.inspect("Doc")
+        self.fa.text = "viejo "
+        send = self.kb.send_combo
+
+        def combo(c):
+            if c == "backspace":
+                return  # clear lost
+            if c == "ctrl+v":
+                self.kb.events.append(("combo", c))
+                self.fa.text += self.clip.content
+                return
+            send(c)
+
+        self.kb.send_combo = combo
+        with mock.patch.object(wl, "PASTE_POLL", 0.02):
+            res = engine.fill(1, "¡Hola ñandú!", delivery_mode="foreground")
+        self.assertFalse(res.ok)
+        self.assertEqual((res.code, res.readback), ("not_verified", "viejo ¡Hola ñandú!"))
+        self.assertEqual(self.clip.content, "PREV")
+
+    def test_fill_lost_keys_with_old_text_containing_target_is_not_written(self):
+        engine = self.rig(editable=False)
+        engine.inspect("Doc")
+        self.fa.text = "hola mundo"
+        self.kb.send_combo = lambda combo: self.kb.events.append(("combo", combo))
+        self.kb.type_ascii = lambda text: self.kb.events.append(("type", text))
+        with mock.patch.object(wl, "PASTE_POLL", 0.02):
+            res = engine.fill(1, "hola", delivery_mode="foreground")
+        self.assertFalse(res.ok)
+        self.assertEqual((res.code, res.readback), ("not_verified", "hola mundo"))
+
+    def test_fill_invisible_editor_marker_does_not_count_as_text(self):
+        engine = self.rig(editable=False)
+        engine.inspect("Doc")
+        self.fa.text = "\ufeff"
+        self.kb.send_combo = lambda combo: self.kb.events.append(("combo", combo))
+        with mock.patch.object(wl, "PASTE_POLL", 0.02):
+            res = engine.fill(1, "", delivery_mode="foreground")
+        self.assertTrue(res.ok, res.message)
+        self.assertEqual((res.verified, res.readback), (True, "\ufeff"))
 
     def test_fill_checks_active_window_only_with_window_calls(self):
         # zero-setup: AT-SPI FOCUSED is the only evidence available

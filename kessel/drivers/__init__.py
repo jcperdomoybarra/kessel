@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import sys
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
@@ -33,6 +34,11 @@ _DRIVER_CLASSES: dict[str, tuple[str, str]] = {
     "kde_wayland": ("kessel.drivers.kde_wayland", "KdeWaylandDriver"),
     "gnome_wayland": ("kessel.drivers.gnome_wayland", "GnomeWaylandDriver"),
 }
+
+if sys.platform == "win32":  # only selectable where it can run
+    DRIVER_ALIASES.update(dict.fromkeys(("windows", "win32", "uia"), "windows_uia"))
+    KNOWN_DRIVERS += ("windows_uia",)
+    _DRIVER_CLASSES["windows_uia"] = ("kessel.drivers.windows_uia", "WindowsUiaDriver")
 
 _KDE_TOKENS = {"kde", "plasma"}
 _GNOME_TOKENS = {"gnome", "ubuntu", "pop", "zorin"}
@@ -65,6 +71,8 @@ def detect_driver_name(env: Mapping[str, str] | None = None) -> str:
                 + ", ".join(sorted({*KNOWN_DRIVERS, *DRIVER_ALIASES}))
             )
         return name
+    if sys.platform == "win32":  # an X server variable (WSLg, VcXsrv) does not make this an X11 desktop
+        return "windows_uia"
     session = (env.get("XDG_SESSION_TYPE") or "").lower()
     if session == "x11":  # e.g. Hermes Bot Desktop: XDG_SESSION_TYPE=x11 and no WAYLAND_DISPLAY
         return "x11_atspi"

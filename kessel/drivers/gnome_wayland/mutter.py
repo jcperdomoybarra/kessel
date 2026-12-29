@@ -213,6 +213,28 @@ class MutterClient:
             message=f"Focusing window {window_id} {EXTENSION_HINT}.",
         )
 
+    def close_window(self, window_id: str) -> ActionResult:
+        if not self.has_window_calls():
+            return ActionResult(
+                ok=False, action="close_window", code="extension_required",
+                message=f"Closing windows {EXTENSION_HINT}.",
+            )
+        if not str(window_id).isdigit():
+            return ActionResult(
+                ok=False, action="close_window", code="close_failed",
+                message="window-calls needs a numeric window id.",
+            )
+        rc, _ = self._windows_call("Close", ("u", str(int(window_id))))
+        if rc != 0:
+            return ActionResult(
+                ok=False, action="close_window", code="close_failed",
+                message=f"window-calls could not close {window_id}.",
+            )
+        return ActionResult(
+            ok=True, action="close_window", path="window_calls", effect="unverifiable",
+            message=f"Closed {window_id}",
+        )
+
     def move_window(self, window_id: str, workspace: str, follow: bool = False) -> ActionResult:
         if not self.has_window_calls():
             return ActionResult(
