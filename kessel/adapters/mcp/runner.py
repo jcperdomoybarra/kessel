@@ -30,6 +30,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import inspect
 import itertools
 import os
 import re
@@ -128,7 +129,7 @@ OPS: dict[str, dict[str, tuple[Any, Any]]] = {
     "scroll": {"direction": (str, _REQ), "amount": (int, 3), "x": (_NUM, None), "y": (_NUM, None),
                "coord_space": (str, "relative"), "delivery_mode": (str, "foreground"), "window": (_WIN, None)},
     "wait_ready": {"timeout_s": (_NUM, 15.0), "stable_ms": (int, 800), "window": (_WIN, None)},
-    "wait_settled": {"timeout_s": (_NUM, 25.0), "stable_ms": (int, 1200), "require_change": (bool, None),
+    "wait_settled": {"timeout_s": (_NUM, 25.0), "stable_ms": (int, 600), "require_change": (bool, None),
                      "window": (_WIN, None)},
     "assert_text": {"contains": (str, _REQ), "refresh": (bool, True)},
     "wait_text": {"contains": (str, None), "until_gone": (str, None), "timeout_s": (_NUM, 15.0),
@@ -547,6 +548,7 @@ class _OcrAhead:
 # -- batch state -------------------------------------------------------------------
 
 
+FRESH_FRAME_MAX_S = 3.0  # how long a settled frame may stand in for a new capture
 OCR_SUMMARY_LINES = 40  # OCR lines echoed by a wait_text that matched via OCR
 
 
@@ -567,6 +569,9 @@ class RunContext:
     ocr_fresh: bool = False  # OCR of the whole window was part of the last read
     last_png_bytes: bytes | None = None
     ocr_cache: dict[tuple[bytes, str | None], tuple[list[Any], str | None]] = field(default_factory=dict)  # frame hash -> OCR
+    fresh_png: bytes | None = None  # settled frame a wait ended on: a read right after may use it, not re-shoot
+    fresh_at: float = 0.0
+    ocr_inflight: dict[tuple[bytes, str | None], threading.Thread] = field(default_factory=dict)  # speculative OCR
     before_png: bytes | None = None  # the screen right before the last input, what wait_settled compares with
     before_window: str | None = None
     settle_next: bool = False  # the current input step is followed by a wait_settled
@@ -648,6 +653,7 @@ class MtpRunner:
                         self.ctx.read_follows = _read_follows(program, i)
                     if step["op"] not in ("read_screen", "assert_text"):
                         self.ctx.unread_input = None
+                        self.ctx.fresh_png = None  # whatever this step does, the settled frame is no longer the screen
                     self._verify_confirmation(step)
                     entry["message"] = self._handlers[step["op"]](step)
                     completed += 1
@@ -1035,6 +1041,49 @@ class MtpRunner:
         self.ctx.last_image_b64, self.ctx.last_image_mime = snap.image_b64, snap.image_mime or "image/png"
         return png
 
+    def _capture_fresh(self) -> bytes:
+        """The frame a wait just settled on while it is still the last capture (a read right after it needs no
+        second shot), else a new capture."""
+        ctx = self.ctx
+        if (ctx.fresh_png is not None and ctx.fresh_png is ctx.last_png_bytes and ctx.size is not None
+                and self._clock() - ctx.fresh_at <= FRESH_FRAME_MAX_S):
+            return ctx.fresh_png
+        return self._capture()
+
+    def _mark_fresh(self, png: bytes | None) -> None:
+        self.ctx.fresh_png, self.ctx.fresh_at = (png, self._clock()) if png else (None, 0.0)
+
+    def _speculate_ocr(self, png: bytes) -> None:
+        """OCR a settle candidate in the background. Cached under its own pixels' hash, so a frame that then
+        changed can never be answered with this text; at most one job runs at a time."""
+        fn = _hook(self.perception, "ocr_png", "ocr")
+        key = (hashlib.blake2b(png, digest_size=16).digest(), None)
+        ctx = self.ctx
+        if fn is None or key in ctx.ocr_cache or any(t.is_alive() for t in ctx.ocr_inflight.values()):
+            return
+
+        def work() -> None:
+            try:
+                res = fn(png)
+                ctx.ocr_cache[key] = (list((res[0] if isinstance(res, tuple) else res) or []),
+                                      res[1] if isinstance(res, tuple) and len(res) > 1 else None)
+            except Exception:  # the read does its own OCR then
+                pass
+
+        ctx.ocr_inflight[key] = job = threading.Thread(target=work, daemon=True)
+        job.start()
+
+    def _can_speculate(self, fn: Callable[..., Any]) -> bool:
+        """Only where a read after the settle will OCR the whole window anyway: the last read did."""
+        ctx = self.ctx
+        if not (self._has_ocr() and (ctx.ocr_fresh or ctx.last_ocr_raw) and not ctx.ocr_partial):
+            return False
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return "on_stable" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
     def _capture_or_none(self) -> bytes | None:
         try:
             return self._capture()
@@ -1050,6 +1099,8 @@ class MtpRunner:
         if fn is None:
             return None
         key = (hashlib.blake2b(png, digest_size=16).digest(), engine)
+        if (job := self.ctx.ocr_inflight.get(key)) is not None:  # started during the settle: finish, not redo
+            job.join()
         if key in self.ctx.ocr_cache:  # identical pixels: never OCR them twice in one batch
             raw = list(self.ctx.ocr_cache[key][0])
         else:
@@ -1115,7 +1166,7 @@ class MtpRunner:
         return f"{head}\nsource: {source}  size: {w}x{h}  coords: capture-relative (0..{w}, 0..{h})"
 
     def _read_visual(self, *, include_image: bool) -> int:
-        png = self._capture()
+        png = self._capture_fresh()
         self.ctx.last_ocr_raw = []
         lines = self._ocr(png)
         self.ctx.last_ocr_lines = lines or []
@@ -1166,7 +1217,7 @@ class MtpRunner:
     def _add_ocr(self, snap: Snapshot, why: str = "few accessible controls") -> int | None:
         """Keep the controls of the read and append what OCR sees; None if that could not be done."""
         try:
-            png = self._capture()
+            png = self._capture_fresh()
             lines = self._ocr(png)
         except Exception:  # the structured read stands on its own
             return None
@@ -1209,7 +1260,7 @@ class MtpRunner:
                 job, (origin, shot) = ahead
                 png, self.ctx.origin, self.ctx.size = job.png, origin, shot
             else:
-                png = self._capture()
+                png = self._capture_fresh()
             if blank := [box for box in bare if crop(png, box) is None]:  # an empty text area is just empty
                 areas = _unexplained_areas(size, [*told, *blank])
             area, part = next(((a, p) for a in areas if (p := crop(png, a))), (None, None))
@@ -2054,12 +2105,16 @@ class MtpRunner:
         ref = self.ctx.before_png if self.ctx.before_window == self.ctx.window_id else None
         baseline = self.ctx.last_png_bytes or ref or self._capture()
         kw = {"before_png": ref} if ref is not None and ref != baseline else {}
+        if self._can_speculate(fn):
+            kw["on_stable"] = self._speculate_ocr
         ok, png, info = _wait_outcome(fn(self._capture_or_none, baseline_png=baseline, require_change=req_change,
                                          stable_ms=a["stable_ms"], timeout_s=float(a["timeout_s"]), **kw), "settled")
         self.ctx.screen_dirty = True
         if png:
             self.ctx.last_png_bytes = png
             self.ctx.before_png, self.ctx.before_window = png, self.ctx.window_id  # a 2nd wait wants a new change
+            if ok:
+                self._mark_fresh(png)
         if not ok:
             if info.get("lost_window"):
                 raise StepError("window_not_visible",
@@ -2213,6 +2268,8 @@ class MtpRunner:
             if found and (not gone or absent):
                 done = " and ".join(p for p in (f"found '{a['contains']}'" if want else "",
                                                 f"'{a['until_gone']}' gone{unsure}" if gone else "") if p)
+                if self.ctx.ocr_fresh:
+                    self._mark_fresh(self.ctx.last_png_bytes)  # OCR'd just now: a read right after reuses it
                 return done + self._ocr_summary(want)
             if self._clock() >= deadline:
                 break

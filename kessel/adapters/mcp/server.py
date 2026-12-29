@@ -126,7 +126,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                      "{'op':'click_xy','x':548,'y':53}, "
                                      "{'op':'type','text':'hola','submit':true}, "
                                      "{'op':'keys','combo':'ctrl+r'}, "
-                                     "{'op':'wait_settled','stable_ms':1200,'timeout_s':25}, "
+                                     "{'op':'wait_settled'}, "
                                      "{'op':'type','text':'new','clear':true}, "
                                      "{'op':'wait_text','contains':'Done','timeout_s':30}, "
                                      "{'op':'wait_window','title':'Save As'}, "

@@ -779,12 +779,13 @@ def wait_visual_settled(
     baseline_png: bytes | None = None,
     before_png: bytes | None = None,
     require_change: bool = True,
-    stable_ms: int = 1200,
+    stable_ms: int = 600,
     timeout_s: float = 25.0,
     change_timeout_s: float | None = None,
-    poll_ms: int = 250,
+    poll_ms: int = 120,
     change_threshold: float = 1.2,
     stable_threshold: float = 0.8,
+    on_stable: Callable[[bytes], Any] | None = None,
     sleep_fn: Callable[[float], Any] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> tuple[bytes | None, dict]:
@@ -795,6 +796,10 @@ def wait_visual_settled(
     settled, with its box in ``small_change`` (from ``SMALL_CHANGE_LIMIT_S`` on, a small change that
     lasted does not wait for the full limit). It is measured from ``before_png`` when the baseline was
     taken after the action.
+
+    ``on_stable(png)``: called with the first frame of each stretch of stillness after the change, so work
+    on it (OCR) can overlap the ``stable_ms`` wait. The frame counts only if it is the one returned: a
+    caller must compare it with the final ``png`` and drop its work when they differ.
     """
     start = clock_fn()
     base_fp = frame_fingerprint(baseline_png) if baseline_png else None
@@ -835,6 +840,11 @@ def wait_visual_settled(
                 if prev_fp is not None and frame_diff(prev_fp, fp) < stable_threshold:
                     if stable_since is None:
                         stable_since = now
+                        if on_stable is not None:
+                            try:
+                                on_stable(png)
+                            except Exception:  # only a head start: never a reason to fail the wait
+                                pass
                     if (now - stable_since) * 1000.0 >= stable_ms:
                         settled = True
                 else:
