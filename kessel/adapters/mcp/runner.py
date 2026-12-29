@@ -580,7 +580,8 @@ class RunContext:
     last_image_b64: str | None = None
     last_image_mime: str | None = None
     screen_text: str = ""
-    screen_dirty: bool = True  # an action may have changed the screen since the last read
+    snapshot_fresh: bool = False  # last_snapshot describes the screen as it is now (no action since it)
+    _screen_dirty: bool = True  # an action may have changed the screen since the last read
     had_action: bool = False  # at least one mutating UI step ran in this batch
     launch_before_ids: set[str] = field(default_factory=set)
     image_needed: bool = False  # last read had no usable text (or include_image=True)
@@ -592,6 +593,16 @@ class RunContext:
     cdp_target_id: str | None = None  # CDP tab the last open_url drove (window titles lag while it loads)
     input_since_bind: bool = False  # input went to the pinned window: a dialog / new window may be coming
     dialog_pending: bool = False  # the last input may still be opening or closing a dialog
+
+    @property
+    def screen_dirty(self) -> bool:
+        return self._screen_dirty
+
+    @screen_dirty.setter
+    def screen_dirty(self, value: bool) -> None:
+        self._screen_dirty = value
+        if value:  # any action/change invalidates the cached structured snapshot
+            self.snapshot_fresh = False
 
 
 class MtpRunner:
@@ -1128,6 +1139,11 @@ class MtpRunner:
         n = normalize_ocr_line(hit) if hit is not None else None
         return [n] if n else []
 
+    def _ocr_engine_used(self, png: bytes, engine: str | None = None) -> str | None:
+        """Engine that actually produced a cached OCR result (``auto`` may have used another one)."""
+        entry = self.ctx.ocr_cache.get((hashlib.blake2b(png, digest_size=16).digest(), engine))
+        return entry[1] if entry else None
+
     def _find_with_fallback(self, match: str) -> list[dict[str, Any]]:
         """Try current OCR lines first; on a miss, re-read once with neural RapidOCR and once with Tesseract on
         an enlarged image (best-effort; numbers and units gain most). Reads that do not miss never pay for it."""
@@ -1135,7 +1151,10 @@ class MtpRunner:
             return hits
         if not self.ctx.last_png_bytes:
             return []
+        used = self._ocr_engine_used(self.ctx.last_png_bytes)
         for engine in ("rapidocr", "tesseract_x2"):
+            if engine == used:  # the default OCR already ran this engine on these exact pixels
+                continue
             try:
                 lines = self._ocr(self.ctx.last_png_bytes, engine=engine)
             except Exception:
@@ -1187,6 +1206,7 @@ class MtpRunner:
         if snap.window is not None:
             self.ctx.window = snap.window
         self.ctx.last_snapshot = snap
+        self.ctx.snapshot_fresh = True
         origin, size = _capture_origin(snap), _snap_size(snap)
         if origin is not None:
             self.ctx.origin = origin
@@ -1210,7 +1230,7 @@ class MtpRunner:
             states = e.attributes.get("states")
             body.append(f"[{e.index}] {e.role} | {e.label} | {e.value} | {rect} | {e.token}"
                         + (f" | {','.join(states)}" if states else ""))
-        if snap.note.startswith("partial:"):
+        if snap.note and not snap.note.startswith("cdp:"):
             body.append(f"({snap.note})")
         return "\n".join([self._header(f"structured snapshot_id={snap.snapshot_id}"), *body])
 
@@ -1320,8 +1340,8 @@ class MtpRunner:
             if app:
                 self._engram_call("record_inspect", app, structured_count=n, latency_ms=self._ms(t0),
                                   used_ocr=not n and mode == "auto" and has_ocr)
+            snap = self.ctx.last_snapshot
             if n or mode == "structured":
-                snap = self.ctx.last_snapshot
                 added = None
                 if mode == "auto" and has_ocr:
                     if _poor_read(snap):
@@ -1333,9 +1353,13 @@ class MtpRunner:
                         self._capture()
                     self.ctx.image_needed = True
                 source = "cdp" if snap.mode == "cdp" else "structured"
-                return f"{source}: {n} elements" + ("" if added is None else f" + ocr ({added} lines)")
+                note = f" ({snap.note})" if snap.note and not snap.note.startswith("cdp:") else ""
+                return f"{source}: {n} elements" + ("" if added is None else f" + ocr ({added} lines)") + note
             n = self._read_visual(include_image=include_image)
-            return f"auto: 0 accessible elements -> {'ocr' if has_ocr else 'vision'} ({n} lines)"
+            why = "0 accessible elements"
+            if snap.note and not snap.note.startswith("no controls exposed"):
+                why = f"accessible controls were not read ({snap.note})"
+            return f"auto: {why} -> {'ocr' if has_ocr else 'vision'} ({n} lines)"
         n = self._read_visual(include_image=include_image or mode == "vision")
         return f"{mode}: {n} OCR lines" if has_ocr else f"{mode}: image captured (no local OCR)"
 
@@ -1589,6 +1613,7 @@ class MtpRunner:
                 if labels:
                     self._bind(win)
                     self.ctx.last_snapshot = snap
+                    self.ctx.snapshot_fresh = True
                     raise StepError("close_dialog_open", (
                         f"{win.app} ({win.id}) asks in its own window before closing: {', '.join(labels)}. "
                         "Answer it with click_text (Save/Discard is guarded by RiskGuard)."))
@@ -1870,7 +1895,11 @@ class MtpRunner:
                 self.ctx.invalidated.append(anchor_key)
             self.ctx.image_needed = True
             ocr_note = "" if self._has_ocr() else " (no local OCR available)"
-            raise StepError("text_not_found", f"'{match}' is not on screen{ocr_note}; see screen_text.")
+            snap = self.ctx.last_snapshot
+            read_note = ""
+            if snap is not None and snap.note and not snap.note.startswith("no controls exposed"):
+                read_note = f"; controls: {snap.note}"
+            raise StepError("text_not_found", f"'{match}' is not on screen{ocr_note}{read_note}; see screen_text.")
         if len(hits) > 1 and a["nth"] is None and (done := self._click_exact(a, match, hits)):
             return done
         hit = self._choose_ocr(match, hits, a["nth"])
@@ -1892,10 +1921,11 @@ class MtpRunner:
         """OCR misses some texts (a pale placeholder): ask the controls, once, before saying it is not there.
         None when no control with a place in the window is named so."""
         seen = self.ctx.screen_text
-        try:
-            self._read_structured(200)
-        except Exception:  # the OCR answer stands
-            return None
+        if not (self.ctx.snapshot_fresh and self.ctx.last_snapshot is not None):
+            try:
+                self._read_structured(200)
+            except Exception:  # the OCR answer stands
+                return None
         el = self._structured_target(match, a["nth"])
         point = self._pointer_point(el) if el else None
         done = self._activate(a, el, point) if point is not None else None
@@ -1907,13 +1937,15 @@ class MtpRunner:
         """Several OCR hits: the one control labelled exactly ``match`` wins when it sits on one of them and every
         other hit is shown to be part of a longer label ('Guardar como' of 'Guardar como plantilla...').
         None, with nothing clicked, otherwise."""
-        seen, read = self.ctx.screen_text, (self.ctx.last_ocr_lines, self.ctx.last_ocr_raw, self.ctx.ocr_from_poor_read)
-        try:
-            self._read_structured(200)
-        except Exception:  # the OCR answer stands
-            return None
-        # the read may drop the OCR lines, and the hit is still judged by what they say around it
-        self.ctx.last_ocr_lines, self.ctx.last_ocr_raw, self.ctx.ocr_from_poor_read = read
+        seen = self.ctx.screen_text
+        if not (self.ctx.snapshot_fresh and self.ctx.last_snapshot is not None):
+            read = (self.ctx.last_ocr_lines, self.ctx.last_ocr_raw, self.ctx.ocr_from_poor_read)
+            try:
+                self._read_structured(200)
+            except Exception:  # the OCR answer stands
+                return None
+            # the read may drop the OCR lines, and the hit is still judged by what they say around it
+            self.ctx.last_ocr_lines, self.ctx.last_ocr_raw, self.ctx.ocr_from_poor_read = read
         elements = self.ctx.last_snapshot.elements
         ranks = [textmatch.rank_label(e.label, match) for e in elements]
         exact: list[Element] = []

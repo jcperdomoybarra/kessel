@@ -6,10 +6,14 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from kessel.adapters.mcp import launch
 from kessel.core.types import Element, Rect, Window
+from kessel.drivers.hyprland_atspi import input_wl
 from kessel.drivers.linux_common import atspi as atspi_mod
+from kessel.drivers.x11_atspi import input_x11
+from tests.unit.test_input_and_cli import FakeHypr, FakeProcs, field
 from tests.unit.test_mtp_runner import T3_ID, OpaqueAppDriver, make_runner
 from tests.unit.test_names_and_states import BUTTON, CHECKED, LABEL, PANEL, TOGGLE, Form
 from tests.unit.test_x11_atspi import FIELD, FakeAtspi, make_rig
@@ -289,6 +293,92 @@ class BackgroundFillTest(unittest.TestCase):
             res = engine.fill(1, "hola", **kw)
             self.assertEqual(res.code, "foreground_required", (atspi.toolkit, atspi.state, kw))
             self.assertEqual((ft.events, fx.focused), ([], []))
+
+    def test_keys_that_never_arrive_are_not_reported_as_written(self):
+        engine, fx, ft, fa = self._rig()
+        fa.text, ft.atspi = "hola mundo", None  # the field keeps its old text, which contains the new one
+        with mock.patch.object(input_x11, "PASTE_POLL", 0.02):
+            res = engine.fill(1, "hola")
+        self.assertEqual((res.ok, res.verified, res.code), (False, False, "not_verified"))
+
+    def test_a_lost_clear_is_not_reported_as_written(self):
+        engine, fx, ft, fa = self._rig()
+        fa.text = "viejo "
+        send = ft.send_combo
+        ft.send_combo = lambda combo: None if combo == "BackSpace" else send(combo)
+        with mock.patch.object(input_x11, "PASTE_POLL", 0.02):
+            res = engine.fill(1, "hola")
+        self.assertEqual((res.readback, res.code), ("viejo hola", "not_verified"))
+
+    def test_the_invisible_characters_of_a_rich_editor_are_not_old_text(self):
+        engine, fx, ft, fa = self._rig()
+        fa.text = "\ufeff"
+        ft.send_combo = lambda combo: None  # the editor never drops its marker
+        res = engine.fill(1, "hola")
+        self.assertEqual((res.ok, res.readback), (True, "\ufeffhola"))
+
+    def test_the_first_key_waits_for_the_focus_to_arrive(self):
+        class Late(ChromiumAtspi):
+            polls = 0
+
+            def call(self, o, iface, method, args=None, ms=3000):
+                if method == "GetState" and o == FIELD and any(c[2] == "GrabFocus" for c in self.calls):
+                    self.polls += 1
+                    self.focused = self.polls > 3
+                got = super().call(o, iface, method, args, ms)
+                if method == "GrabFocus":
+                    self.focused = False  # the renderer has not answered yet
+                return got
+
+        engine, fx, ft, fa = self._rig(Late())
+        focused_at_key = []
+        send = ft.send_combo
+        ft.send_combo = lambda combo: (focused_at_key.append(fa.focused), send(combo))
+        res = engine.fill(1, "hola")
+        self.assertTrue(res.ok, res.message)
+        self.assertTrue(focused_at_key and all(focused_at_key))
+
+
+class WaylandBackgroundFillTest(unittest.TestCase):
+    """The same background fill on Hyprland."""
+
+    class Hypr(FakeHypr):
+        def __init__(self, address="0xabc", title="Compose - Mousepad", **kw):
+            super().__init__(title=title, **kw)
+            self.active["address"] = address
+
+    def _fill(self, atspi=None, hypr=None, arrives=True, text="hola", old="", **kw):
+        atspi = atspi or ChromiumAtspi()
+        atspi.text = old
+        hypr, procs = hypr or self.Hypr(), FakeProcs(atspi, paste_works=arrives)
+        with mock.patch.object(input_wl, "_run", procs), mock.patch.multiple(input_wl, PASTE_POLL=0.02,
+                                                                            PASTE_GRACE=0.0):
+            res = input_wl.fill_atspi(atspi, hypr, field(), text, window_id="0xabc", **kw)
+        return res, hypr, procs, atspi
+
+    def test_the_first_write_into_the_active_window_changes_no_window_focus(self):
+        res, hypr, procs, atspi = self._fill()
+        self.assertEqual((res.ok, res.readback, hypr.focused), (True, "hola", []), res.message)
+        self.assertIn("already had the focus", res.message)
+        self.assertIn("GrabFocus", [c[2] for c in atspi.calls])
+
+    def test_another_window_in_front_is_left_alone(self):
+        for hypr in (self.Hypr("0xdef"), self.Hypr(pid=1), self.Hypr(title="Other window")):
+            res, hypr, procs, atspi = self._fill(hypr=hypr)
+            self.assertEqual(res.code, "foreground_required", hypr.active)
+            self.assertEqual((procs.calls, hypr.focused), ([], []))
+            self.assertNotIn("GrabFocus", [c[2] for c in atspi.calls])
+
+    def test_other_toolkits_read_only_fields_and_submit_still_need_foreground(self):
+        for atspi, kw in ((ChromiumAtspi("gtk"), {}), (ChromiumAtspi(state=0), {}),
+                          (ChromiumAtspi(), {"submit": True})):
+            res, hypr, procs, _ = self._fill(atspi, **kw)
+            self.assertEqual(res.code, "foreground_required", (atspi.toolkit, atspi.state, kw))
+            self.assertEqual((procs.calls, hypr.focused), ([], []))
+
+    def test_keys_that_never_arrive_are_not_reported_as_written(self):
+        res = self._fill(arrives=False, old="hola mundo")[0]
+        self.assertEqual((res.ok, res.verified, res.code), (False, False, "not_verified"))
 
 
 if __name__ == "__main__":

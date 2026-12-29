@@ -31,10 +31,20 @@ EDITABLE_ROLE_NAMES = ("entry", "text", "password text", "combo box", "spin butt
 # GtkCellAccessible lists "expand or contract" first: these are pressed by action name, never by position
 CELL_ROLE_NAMES = ("table cell", "tree item", "row header")
 CELL_PRESS_ACTIONS = ("click", "press", "activate", "open", "jump")
+INVISIBLE = dict.fromkeys(map(ord, "\u200b\ufeff\ufffc"))  # rich web editors keep these around the text
 
 
 def norm_text(text: str) -> str:
     return " ".join(str(text).split())
+
+
+def shows_written(got: str, text: str, before: str) -> bool:
+    """Does the field show ``text`` in place of ``before``? A web field may reflow spaces or add to the text, but
+    what it held must be gone: lost keys, or a lost clear, leave it there."""
+    seen, want, old = (norm_text(str(t).translate(INVISIBLE)) for t in (got, text, before))
+    if not want:
+        return not seen
+    return seen == want or (want in seen and (not old or old not in seen))
 
 
 def variant(sig: str, value: Any) -> Any:
@@ -105,11 +115,13 @@ def has_atspi_focus(atspi, obj: tuple[str, str]) -> bool:
     return bool(state and state[0] & STATE_FOCUSED)
 
 
-def usable_state(atspi, obj: tuple[str, str]) -> int | None:
+def usable_state(atspi, obj: tuple[str, str], *, raise_timeout: bool = False) -> int | None:
     """The ENABLED and SENSITIVE bits, 0 on a greyed-out control; None if the state is unreadable or empty."""
     try:
         state = atspi.call(obj, A + "Accessible", "GetState", ms=1000)[0]
-    except ATSPI_ERRORS:
+    except ATSPI_ERRORS as e:
+        if raise_timeout and timed_out(e):
+            raise
         return None
     return state[0] & (STATE_ENABLED | STATE_SENSITIVE) if state and any(state) else None
 
@@ -190,7 +202,13 @@ def press_atspi(atspi, element: Element) -> ActionResult:
             message=f"'{element.label}': its action only highlights it, nothing was chosen; "
                     "use click_text, or the arrow keys and Return.",
         )
-    usable = usable_state(atspi, obj)
+    try:
+        usable = usable_state(atspi, obj, raise_timeout=True)
+    except ATSPI_ERRORS:  # a frozen app: a press would only queue up and run later, after more timeouts
+        return ActionResult(
+            ok=False, action="press", code="action_failed", path="atspi_action",
+            message=f"The app is not answering; '{element.label}' was not pressed. Retry in a moment.",
+        )
     if usable is not None and not usable & STATE_SENSITIVE:
         return ActionResult(
             ok=False, action="press", code="element_disabled", path="atspi_action",

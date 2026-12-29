@@ -41,7 +41,7 @@ ROLE_LIST_ITEM = 32
 VIEW_ITEM_ROLES = BULK_ROLES | {ROLE_LIST_ITEM, 10, 57}  # Qt: SHOWING even when their view is not
 ROLE_STATIC = 116             # a run of text of a web page
 ROLE_LINK = 88
-SWITCH_ROLES = frozenset({7, 62})          # check box, toggle button
+SWITCH_ROLES = frozenset({7, 44, 62})      # check box, radio button, toggle button
 SWITCH_KINDS = ("switch", "checkbox")      # their ARIA role, as web toolkits tell it
 RELATION_LABELLED_BY = 2
 ROLE_TABLE = 55
@@ -56,6 +56,10 @@ ROLE_PANEL, ROLE_SCROLL_PANE, ROLE_IMAGE = 39, 49, 27
 GTK4_MAX_NODES = 6000          # of a GTK 4 window: it is all containers, a calendar has 2000; BUDGET bounds the time
 PARTIAL_NOTE = "partial: the window is too big to read whole; some controls are missing"
 ROLE_LIST_ITEM, ROLE_LIST_BOX = 32, 98
+ROLE_RADIO = 44
+ROLE_TREE_ITEM = 91
+ROLE_ROW_ROLES = frozenset({ROLE_LIST_ITEM, ROLE_TREE_ITEM, ROLE_TABLE_CELL, 47, 58})
+ROLE_ROW_HOLDERS = frozenset({ROLE_LIST_BOX, ROLE_TABLE, 65, 66})  # list box, table, tree, tree table
 MAX_NAMELESS_ROWS = 40     # GTK 3 list box rows named from their labels per read
 ROLE_LAYERED_PANE = 30      # GtkIconView
 ROLE_SCROLL_BAR = 48
@@ -164,6 +168,58 @@ def nearest_label(field, labels: list, others: list) -> str:
     return ""
 
 
+def inside_box(ext, box) -> bool:
+    """Is the centre of ``ext`` inside ``box``?"""
+    if not (ext and box and len(ext) == 4 and len(box) == 4):
+        return False
+    return (box[0] <= ext[0] + ext[2] / 2 < box[0] + box[2]
+            and box[1] <= ext[1] + ext[3] / 2 < box[1] + box[3])
+
+
+def nearby_label(box, labels: list, others: list) -> tuple[str, tuple] | None:
+    """Closest label beside ``box`` on its row (left or right) or just above it, not across another
+    control. ``labels`` are ``(text, extents)``, ``others`` are control extents. ``(text, extents)`` or None."""
+    x, y, w, h = box
+
+    def row(ext) -> bool:
+        return min(y + h, ext[1] + ext[3]) - max(y, ext[1]) > 0
+
+    def column(ext) -> bool:
+        return ext[0] < x + w and x < ext[0] + ext[2]
+
+    best = None
+    for text, e in labels:
+        if not (text and e and e[2] > 0 and e[3] > 0):
+            continue
+        lx, ly, lw, lh = e
+        if row(e):
+            if lx + lw <= x + 4:  # to the left
+                gap = max(0.0, x - (lx + lw))
+                if gap <= LABEL_GAP[0] and not any(
+                        row(o) and lx + lw <= o[0] + o[2] / 2 < x and o[0] + o[2] <= x + 4 for o in others):
+                    cand = (0, gap, text, e)
+                else:
+                    continue
+            elif lx >= x + w - 4:  # to the right
+                gap = max(0.0, lx - (x + w))
+                if gap <= LABEL_GAP[0] and not any(
+                        row(o) and x + w <= o[0] + o[2] / 2 < lx and o[0] >= x + w - 4 for o in others):
+                    cand = (0, gap, text, e)
+                else:
+                    continue
+            else:  # overlapping/inside the control's box
+                cand = (0, 0, text, e)
+        elif column(e) and -4 <= y - (ly + lh) <= LABEL_GAP[1]:  # right above
+            if any(column(o) and ly + lh <= o[1] + o[3] / 2 < y and o[1] + o[3] <= y + 4 for o in others):
+                continue
+            cand = (1, max(0.0, y - (ly + lh)), text, e)
+        else:
+            continue
+        if best is None or cand[:2] < best[:2]:
+            best = cand
+    return (best[2], best[3]) if best else None
+
+
 def clip(ext, box) -> tuple | None:
     """``ext`` cut to ``box``, None if its centre is outside it."""
     (x, y, w, h), (bx, by, bw, bh) = ext, box
@@ -270,6 +326,7 @@ class AtspiClient:
         self.bus_app: dict[str, str] = {}  # D-Bus name -> AT-SPI app name
         self._pids: dict[str, int] = {}
         self._resting: dict[str, float] = {}  # D-Bus name -> when window_titles may ask it again
+        self._pid_pass: tuple[int, bool] | None = None  # windows(): only the apps of this PID, or all but them
         self.timed_out = False
         self.walked = False  # the last _collect walked the tree: nothing filtered by state
         self.bulk_cut = False  # the last _collect hit its cap of cells / icons
@@ -364,6 +421,9 @@ class AtspiClient:
         self._connect()
         apps = [tuple(o) for o in self.call(ROOT, A + "Accessible", "GetChildren")[0]]
         apps = [o for o in apps if self.bus_app.get(o[0]) not in self.gave_up]
+        if self._pid_pass:  # the bus daemon tells the PID, so a hung application is not waited for
+            pid, wanted = self._pid_pass
+            apps = [o for o in apps if (self._pid_of(o[0]) == pid) is wanted]
         ms = int(1000 * BUDGET)
         kids = self.many([(o, A + "Accessible", "GetChildren", None) for o in apps], ms=ms)
         pairs = [(a, tuple(w)) for a, k in zip(apps, kids) if k for w in k[0]]
@@ -409,10 +469,12 @@ class AtspiClient:
         title = window.title or ""
         if not title and not window.pid:
             return None
-        wins = self.windows()
-        same_pid = []
+        wins, same_pid = [], []
         if window.pid:
+            wins = self._windows_pass(window.pid, True)
             same_pid = [w for w in wins if self._pid_of(w[2][0]) == window.pid]
+        if not same_pid and title:
+            wins = self._windows_pass(window.pid, False) if window.pid else self.windows()
         # With a PID match only that process's windows are candidates: never mix two browser windows.
         if same_pid:
             named = [w for _, t, w in same_pid if t and t == title] or [
@@ -433,6 +495,13 @@ class AtspiClient:
             if hit:
                 return hit
         return None
+
+    def _windows_pass(self, pid: int, wanted: bool) -> list:
+        self._pid_pass = (pid, wanted)
+        try:
+            return self.windows()
+        finally:
+            self._pid_pass = None
 
     def _pick_window(self, window: Window, wins: list, *, named: bool) -> tuple[str, str] | None:
         """The one of these windows of its process that ``window`` is, where the title does not tell: GTK names an
@@ -683,6 +752,7 @@ class AtspiClient:
 
         up = parents(found)
         above = parents(list(dict.fromkeys(up.values())))  # a cell with two renderers is one level deeper
+        self.up.update({**up, **above})  # not asked again for the rest of the read
         holders = list(dict.fromkeys([*up.values(), *above.values()]))
         kinds = self._ask(holders, A + "Accessible", "GetInterfaces", end=end)
         tables = [o for o, k in kinds.items() if k and A + "Table" in k[0]]
@@ -830,6 +900,8 @@ class AtspiClient:
                         parent[c] = o
                         if o in self.doc_text:
                             self.doc_text.add(c)
+        if frontier:
+            self.cut = True  # out of time or nodes with a level left unread
         hidden.update(frontier)  # out of time or of nodes: the last level never had its state checked
         self.up.update(parent)
         if office and len(bars) > 1:
@@ -856,6 +928,8 @@ class AtspiClient:
         end = time.perf_counter() + BUDGET
         root = (obj[0], ROOT[1])
         got = self.many([(root, A + "Accessible", "GetChildren", None)], ms=_left_ms(end))
+        if self.timed_out:  # not even its windows: the read after this would only wait as long again
+            return self._give_up(self.app_name(obj))
         others = [tuple(o) for o in got[0][0] if tuple(o) != obj] if got[0] else []
         if not others:
             return []
@@ -956,12 +1030,13 @@ class AtspiClient:
         if app in self.gave_up:
             snap.note = f"{app} did not answer within {BUDGET}s; skipped"
             return snap
+        snap.truncated = self.bulk_cut or self.cut
         if not found:
-            snap.note = "no controls exposed by AT-SPI"
+            # A cut walk read nothing because it ran out of time or nodes, not because the app exposed nothing.
+            snap.note = PARTIAL_NOTE if self.cut else "no controls exposed by AT-SPI"
             return snap
 
         end = time.perf_counter() + BUDGET
-        snap.truncated = self.bulk_cut or self.cut
         if self.cut:
             snap.note = PARTIAL_NOTE
         if self.tree:
@@ -1020,8 +1095,8 @@ class AtspiClient:
         captioned = self._name_from_text(raw, end)
         whole = self.walked or should_walk_carefully(app, self.heavy)  # then every label was already read
         named = self._name_unnamed(raw, states, obj, labels if whole else None, end)
-        named.update(self._name_switches(raw, end))
-        extra: dict = {} if self.tree else self._name_rows(raw, states, end)
+        extra: dict = {} if self.tree else self._name_rows(raw, states, end, obj)
+        named.update(self._name_switches(raw, end, extra, obj))
         if self.tree:
             extra = atspi_gtk4.finish(self, raw, states, boxes, win_ext, popups, window, end)
         raw = [r for r in raw if r[0] or r[1] in EDITABLE_ROLES or r[1] in DOCUMENT_ROLES
@@ -1104,7 +1179,8 @@ class AtspiClient:
         where ``seen``. Returns the controls kept, ``{object: attributes}`` of the items of combo box lists and
         the states read."""
         def parents(objs) -> dict:
-            new = [o for o in objs if o not in self.up]  # a walked tree has them
+            self.up.update({o: self.cell_of[o] for o in objs if o in self.cell_of})
+            new = [o for o in objs if o not in self.up]  # a walked tree or the hit test has them
             got = self._ask(new, *self.prop("Parent"), end=end)
             self.up.update({o: tuple(p[0]) for o, p in got.items() if p and p[0]})
             return {o: self.up[o] for o in objs if o in self.up}
@@ -1162,14 +1238,16 @@ class AtspiClient:
         parent = {**self.up, **known, **{o: tuple(p[0]) for o, p in asked.items() if p and p[0]}}
         holders = list(dict.fromkeys(parent[r[4]] for r in cells + heads if r[4] in parent))
         new = [o for o in holders if o not in known]
+        unplaced = [o for o in new if o not in self.up]
         ext_arg = GLib.Variant("(u)", (1 if self.origin is None else 0,))
         got = self.many([(o, A + "Component", "GetExtents", ext_arg) for o in holders]
                         + [(o, A + "Accessible", "GetRole", None) for o in new]
-                        + [(o, *self.prop("Parent")) for o in new], ms=_left_ms(end))
+                        + [(o, *self.prop("Parent")) for o in unplaced], ms=_left_ms(end))
         got, kinds, ups = got[:len(holders)], got[len(holders):len(holders) + len(new)], got[len(holders) + len(new):]
         boxes = {o: self._placed(g[0]) for o, g in zip(holders, got) if g and g[0][2] > 0 and g[0][3] > 0}
         roles = {**dict.fromkeys(known, ROLE_TABLE_CELL), **{o: g[0] for o, g in zip(new, kinds) if g}}
-        above = {**known, **{o: tuple(g[0]) for o, g in zip(new, ups) if g and g[0]}}
+        above = {**known, **{o: self.up[o] for o in new if o in self.up},
+                 **{o: tuple(g[0]) for o, g in zip(unplaced, ups) if g and g[0]}}
         # A column with an icon and a text: the cell read sits in a nameless cell, and that one in the table
         table_of = {o: above[o] for o in holders if roles.get(o) == ROLE_TABLE_CELL and o in above}
         more = [o for o in dict.fromkeys(table_of.values()) if o not in boxes]
@@ -1321,76 +1399,300 @@ class AtspiClient:
             give(r, nearest_label(r[2], near, [o[2] for o in raw if o is not r and o[2] and o[2][2] > 0]), "beside")
         return source
 
-    def _name_rows(self, raw: list, states: dict, end: float) -> dict:
-        """A GTK 3 list box row (the places of a file dialog) has no name and no action: name it from the labels
-        inside, to be clicked with the pointer on the first of them. ``{object: element attributes}``."""
+    def _names_labelled_by(self, objs: list, end: float) -> dict:
+        """``{object: label_object}`` of the first LABELLED_BY relation of each object that has one."""
+        if not objs:
+            return {}
+        try:
+            got = self._ask(objs, A + "Accessible", "GetRelationSet", end=end)
+        except Exception:  # a control that cannot answer loses only its borrowed name
+            return {}
+        by = {}
+        for o, reply in got.items():
+            try:
+                rels = reply[0]
+            except (TypeError, IndexError, KeyError):
+                continue
+            for item in rels or ():
+                try:
+                    kind, targets = item
+                except (TypeError, ValueError):
+                    continue
+                if kind == RELATION_LABELLED_BY and targets:
+                    try:
+                        by[o] = tuple(targets[0])
+                    except (TypeError, ValueError):
+                        pass
+                    break
+        return by
+
+    def _object_texts(self, objs: list, end: float) -> dict:
+        """Accessible name of each object, else its Text; ``{object: text}``."""
+        objs = list(dict.fromkeys(objs))
+        if not objs:
+            return {}
+        try:
+            got = self._ask(objs, *self.prop("Name"), end=end)
+        except Exception:
+            got = {}
+        out = {o: str(v[0] or "").strip() if v else "" for o, v in got.items()}
+        bare = [o for o in objs if not out.get(o)]
+        if bare:
+            for o, text in zip(bare, self._texts(bare, end)):
+                out[o] = str(text or "").strip()
+        return out
+
+    def _name_rows(self, raw: list, states: dict, end: float, obj=None) -> dict:
+        """Name nameless rows and cells (GTK 3 list box rows, tree/table rows) from a label they point to,
+        the labels inside and beside them, or their content, so the pointer can click rows with no action."""
         def inside(box, ext) -> bool:
             x, y = ext[0] + ext[2] / 2, ext[1] + ext[3] / 2
             return box[0] <= x < box[0] + box[2] and box[1] <= y < box[1] + box[3]
 
-        rows = [r for r in raw if not r[0] and r[1] == ROLE_LIST_ITEM and r[2] and r[2][2] > 0 and r[2][3] > 0
-                and r[4] in states and states[r[4]][0] & STATE_SHOWING][:MAX_NAMELESS_ROWS]
+        def squeeze(texts) -> str:
+            text = texts if isinstance(texts, str) else " ".join(str(t or "") for t in texts)
+            return " ".join(text.split())[:120]
+
+        rows = [r for r in raw if not r[0] and r[1] in ROLE_ROW_ROLES and r[2] and r[2][2] > 0
+                and r[2][3] > 0 and r[4] in states and states[r[4]][0] & STATE_SHOWING][:MAX_NAMELESS_ROWS]
         if not rows:
             return {}
         ups = self._ask([r[4] for r in rows], *self.prop("Parent"), end=end)
         ups = {o: tuple(p[0]) for o, p in ups.items() if p and p[0]}
         roles = self._ask(list(dict.fromkeys(ups.values())), A + "Accessible", "GetRole", end=end)
-        lists = {o for o, role in roles.items() if role == (ROLE_LIST_BOX,)}
-        labels = [la for o in lists for la in self._labels(o, end)]  # one query for all the rows of a list
-        # what a control of its own says (a button in the row) is not the row's name
-        own = [r[2] for r in raw if r[0] and r[1] != ROLE_LIST_ITEM and r[2] and r[2][2] > 0]
+        holders = {o for o, role in roles.items() if role and role[0] in ROLE_ROW_HOLDERS}
+        labels_by_holder: dict = {}
+        for holder in holders:
+            try:
+                labels_by_holder[holder] = self._labels(holder, end)
+            except Exception:
+                labels_by_holder[holder] = []
+        raw_labels = [(r[0], r[2], r[4]) for r in raw
+                      if r[1] == ROLE_LABEL and r[0] and r[2] and r[2][2] > 0 and r[2][3] > 0]
+        window_labels: list | None = None
+
+        def from_window() -> list:
+            nonlocal window_labels
+            if window_labels is None:
+                try:
+                    window_labels = self._labels(obj, end) if obj is not None else []
+                except Exception:
+                    window_labels = []
+            return window_labels
+
+        # what a control of its own says (a button in the row) is not the row's name; labels are text, not controls
+        own = [r[2] for r in raw if r[0] and r[1] not in (ROLE_LABEL, ROLE_STATIC)
+               and r[2] and r[2][2] > 0]
         out = {}
+
+        def usable(text, ext) -> bool:
+            return bool(text and ext and ext[2] > 0 and ext[3] > 0 and not any(inside(b, ext) for b in own))
+
+        def label_row(r, text, refs, click_ext=None, where="content") -> bool:
+            text = squeeze(text)
+            if not text:
+                return False
+            r[0] = text
+            attrs = {"label_from": where, "row_text": True}
+            if refs:
+                attrs["label_refs"] = list(dict.fromkeys(o for o in refs if o))
+            if r[1] == ROLE_LIST_ITEM:  # a GTK list row has no action: click where its text is
+                attrs.update(pointer_only=True, extents=r[2])
+                (x, y, w, h), (lx, ly, lw, lh) = r[2], click_ext or r[2]
+                attrs["click_at"] = ((lx + lw / 2 - x) / w, (ly + lh / 2 - y) / h)
+            out[r[4]] = attrs
+            return True
+
+        remaining = []
         for r in rows:
-            if ups.get(r[4]) not in lists:
+            holder = ups.get(r[4])
+            allowed = holder in holders if r[1] == ROLE_LIST_ITEM else True
+            here = []
+            if holder in holders:
+                here = [la for la in labels_by_holder.get(holder, [])
+                        if usable(la[0], la[1]) and inside(r[2], la[1])]
+            if not here:
+                here = [la for la in raw_labels if usable(la[0], la[1]) and inside(r[2], la[1])]
+            if not here and allowed:
+                others = [*own, *(o[2] for o in raw if o[4] != r[4] and o[1] in ROLE_ROW_ROLES
+                                   and o[2] and o[2][2] > 0)]
+                cand = [la for la in labels_by_holder.get(holder, []) if usable(la[0], la[1])]
+                cand += [la for la in raw_labels if usable(la[0], la[1]) and la not in cand]
+                if not cand:
+                    cand = [la for la in from_window() if usable(la[0], la[1])]
+                cand = [la for la in cand if not any(inside(b, la[1]) for b in others if b != r[2])]
+                hit = nearby_label(r[2], [(t, e) for t, e, _ in cand],
+                                   [b for b in others if b != r[2]])
+                if hit:
+                    text, ext = hit
+                    o = next((o for t, e, o in cand if t == text and e == ext), None)
+                    here = [(text, ext, o)]
+            if here and label_row(r, " ".join(t for t, _, _ in here),
+                                  [o for _, _, o in here], click_ext=here[0][1]):
                 continue
-            here = [la for la in labels if la[0] and inside(r[2], la[1]) and not any(inside(b, la[1]) for b in own)]
-            r[0] = " ".join(" ".join(text for text, _, _ in here).split())[:120]
-            if not r[0]:
+            remaining.append(r)
+        if not remaining:
+            return out
+        # Rows completely without content labels: an explicit LABELLED_BY relation (even outside a list box),
+        # then a nearby label beside a row inside a list/table/tree.
+        by = self._names_labelled_by([r[4] for r in remaining], end)
+        targets = list(dict.fromkeys(by.values()))
+        said = self._object_texts(targets, end) if targets else {}
+        still = []
+        for r in remaining:
+            target = by.get(r[4])
+            text = said.get(target, "") if target else ""
+            if text and label_row(r, text, [target], where="label"):
                 continue
-            (x, y, w, h), (lx, ly, lw, lh) = r[2], here[0][1]
-            out[r[4]] = {"label_from": "content", "label_refs": [o for _, _, o in here], "row_text": True,
-                         "pointer_only": True, "extents": r[2],
-                         "click_at": ((lx + lw / 2 - x) / w, (ly + lh / 2 - y) / h)}
+            still.append(r)
+        labels = [la for la in raw_labels if usable(la[0], la[1])]
+        for r in still:
+            if r[1] == ROLE_LIST_ITEM and ups.get(r[4]) not in holders:
+                continue  # a GTK list item outside a list box is not guessed from nearby text
+            here = labels or [la for la in from_window() if usable(la[0], la[1])]
+            hit = nearby_label(r[2], [(t, e) for t, e, _ in here], [b for b in own if b != r[2]])
+            if hit:
+                text2, ext = hit
+                o = next((o for t, e, o in here if t == text2 and e == ext), None)
+                label_row(r, text2, [o] if o else [], click_ext=ext, where="beside")
         return out
 
-    def _name_switches(self, raw: list, end: float) -> dict:
-        """Name the switches and check boxes of a web page that have no name from the text before them in the
-        tree, and place them where they are drawn: the input itself is often 1x1. ``{object: "beside"}``."""
+    def _name_switches(self, raw: list, end: float, extra: dict | None = None, obj=None) -> dict:
+        """Name check boxes and radio buttons, and web switches with no name of their own, from the label
+        they point to, a label inside or beside them, or the text before them in the tree (the web input is
+        often 1x1). ``{object: where the label came from}``; ``extra`` receives label refs and placement."""
         bare = [r for r in raw if not r[0] and r[1] in SWITCH_ROLES and r[2]]
         if not bare:
             return {}
-        attrs = self._ask([r[4] for r in bare], A + "Accessible", "GetAttributes", end=end)
-        ext_arg = GLib.Variant("(u)", (1,))
         source = {}
-        for r in bare:
-            if not (attrs.get(r[4]) and attrs[r[4]][0].get("xml-roles") in SWITCH_KINDS):
+
+        def give(r, text, where, refs=()) -> None:
+            text = " ".join(str(text or "").split())[:120]
+            if not text or r[0]:
+                return
+            r[0] = text
+            source[r[4]] = where
+            if extra is not None:
+                attrs = extra.setdefault(r[4], {})
+                attrs["label_from"] = where
+                if refs:
+                    attrs["label_refs"] = list(dict.fromkeys(o for o in refs if o))
+
+        by = self._names_labelled_by([r[4] for r in bare], end)
+        if by:
+            targets = list(dict.fromkeys(by.values()))
+            said = self._object_texts(targets, end)
+            for r in bare:
+                target = by.get(r[4])
+                if target and said.get(target):
+                    give(r, said[target], "label", [target])
+        remaining = [r for r in bare if not r[0]]
+        if not remaining:
+            return source
+        # Only a role that says it is a switch/checkbox (a toggle button may be any icon button) is taken
+        # from its siblings in the tree; native check boxes and radio buttons are unambiguous roles.
+        attr_objs = [r[4] for r in remaining if r[1] == 62]
+        attrs = self._ask(attr_objs, A + "Accessible", "GetAttributes", end=end) if attr_objs else {}
+        allowed: set = set()
+        for r in remaining:
+            if r[1] == 62:
+                if attrs.get(r[4]) and attrs[r[4]][0].get("xml-roles") in SWITCH_KINDS:
+                    allowed.add(r[4])
+            else:
+                allowed.add(r[4])
+        ext_arg = GLib.Variant("(u)", (1,))
+        for r in remaining:
+            if r[4] not in allowed:
                 continue
             node, box = r[4], r[2]
             for _ in range(SWITCH_LEVELS):
-                up = self.many([(node, *self.prop("Parent"))], ms=_left_ms(end))[0]
-                if not up:
+                try:
+                    up = self.many([(node, *self.prop("Parent"))], ms=_left_ms(end))[0]
+                    if not up or not up[0]:
+                        break
+                    parent = tuple(up[0])
+                    kids, ext = self.many([(parent, A + "Accessible", "GetChildren", None),
+                                           (parent, A + "Component", "GetExtents", ext_arg)], ms=_left_ms(end))
+                except Exception:
                     break
-                parent = tuple(up[0])
-                kids, ext = self.many([(parent, A + "Accessible", "GetChildren", None),
-                                       (parent, A + "Component", "GetExtents", ext_arg)], ms=_left_ms(end))
-                kids = [tuple(k) for k in kids[0]] if kids else []
+                kids = [tuple(k) for k in kids[0]] if kids and kids[0] else []
                 if node not in kids:
                     break
-                if ext and min(box[2], box[3]) <= 2 < min(ext[0][2], ext[0][3]):
+                if ext and ext[0] and min(box[2], box[3]) <= 2 < min(ext[0][2], ext[0][3]):
                     box = ext[0]
-                texts, stop = self._texts_before(kids[:kids.index(node)], end)
-                if name := adjacent_label(box, texts):
+                at = kids.index(node)
+                texts, stop = self._texts_before(kids[:at], end)
+                name = adjacent_label(box, texts)
+                if not name and texts:
+                    hit = nearby_label(box, texts, [])
+                    name = hit[0] if hit else ""
+                if not name:
+                    after = self._texts_after(kids[at + 1:], end)
+                    hit = nearby_label(box, after, [])
+                    name = hit[0] if hit else ""
+                if name:
                     r[0], r[2], source[r[4]] = name[:120], box, "beside"
+                    if extra is not None:
+                        extra.setdefault(r[4], {})["label_from"] = "beside"
                 if name or stop:
                     break
                 node = parent
+        # Child/sibling labels not found by the tree walk: use role LABEL objects in the parent, or in the read.
+        still = [r for r in bare if not r[0] and r[4] in allowed]
+        if not still:
+            return source
+        raw_labels = [(r[0], r[2], r[4]) for r in raw
+                      if r[1] == ROLE_LABEL and r[0] and r[2] and r[2][2] > 0 and r[2][3] > 0]
+        own = [r[2] for r in raw if r[0] and r[1] not in (ROLE_LABEL, ROLE_STATIC)
+               and r[2] and r[2][2] > 0]
+        try:
+            ups = self._ask([r[4] for r in still], *self.prop("Parent"), end=end)
+        except Exception:
+            ups = {}
+        ups = {o: tuple(p[0]) for o, p in ups.items() if p and p[0]}
+        by_parent: dict = {}
+        for parent in dict.fromkeys(ups.values()):
+            try:
+                by_parent[parent] = self._labels(parent, end)
+            except Exception:
+                by_parent[parent] = []
+        window_labels: list | None = None
+        for r in still:
+            cand = [la for la in raw_labels if not any(
+                inside_box(la[1], other) for other in own if other != r[2])]
+            for la in by_parent.get(ups.get(r[4]), []):
+                if la[0] and la[1] and not any(inside_box(la[1], other) for other in own if other != r[2]):
+                    if not any(la[0] == c[0] and la[1] == c[1] for c in cand):
+                        cand.append(la)
+            if not cand and obj is not None:
+                if window_labels is None:
+                    try:
+                        window_labels = self._labels(obj, end)
+                    except Exception:
+                        window_labels = []
+                cand = [la for la in window_labels if la[0] and la[1] and not any(
+                    inside_box(la[1], other) for other in own if other != r[2])]
+            hit = nearby_label(r[2], [(t, e) for t, e, _ in cand],
+                               [o for o in own if o != r[2]])
+            if hit:
+                text, ext = hit
+                o = next((o for t, e, o in cand if t == text and e == ext), None)
+                give(r, text, "beside", [o] if o else [])
         return source
 
     def _texts_before(self, siblings: list, end: float) -> tuple[list, bool]:
         """``(text, extents)`` of the showing text in ``siblings``, back to the nearest one holding a control;
         True if one does. Links are part of a text."""
+        return self._texts_from(siblings, end, reverse=True)
+
+    def _texts_after(self, siblings: list, end: float) -> list:
+        """Like ``_texts_before``, for the siblings after a control (a check box's label to its right)."""
+        return self._texts_from(siblings, end, reverse=False)[0]
+
+    def _texts_from(self, siblings: list, end: float, *, reverse: bool) -> tuple[list, bool]:
         found: list = []
-        for top in reversed(siblings[-SWITCH_SIBLINGS:]):
+        seq = list(reversed(siblings[-SWITCH_SIBLINGS:])) if reverse else list(siblings[:SWITCH_SIBLINGS])
+        for top in seq:
             frontier, texts, seen = [top], [], 0
             while frontier and seen < SWITCH_NODES:
                 seen += len(frontier)
@@ -1411,7 +1713,10 @@ class AtspiClient:
                     elif kids:
                         below += [tuple(k) for k in kids[0]]
                 frontier = below
-            found = texts + found
+            if reverse:
+                found = texts + found
+            else:
+                found.extend(texts)
         return found, False
 
     def page_texts(self, window: Window) -> list[str]:

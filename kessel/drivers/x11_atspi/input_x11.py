@@ -33,6 +33,7 @@ from ..linux_common.atspi_actions import (
     has_atspi_focus,
     norm_text,
     read_element_text,
+    shows_written,
     top_window_name,
     is_writable_web_field,
     try_set_text_contents,
@@ -1046,6 +1047,7 @@ def fill_x11(
                          "foreground")
 
     path = "xtest_paste" if needs_clipboard_paste(text) else "xtest"
+    before = read_element_text(atspi, obj)
     ok, got, typed = False, "", False
     try:
         xtest.send_combo("ctrl+a")
@@ -1064,11 +1066,11 @@ def fill_x11(
                     xtest.send_combo("ctrl+v")
                     typed = True
                     serving.wait_served()
-                    ok, got = _poll_readback(atspi, obj, text)
+                    ok, got = _poll_readback(atspi, obj, text, before)
                     if not ok:
                         time.sleep(PASTE_GRACE)  # let a late Ctrl+V consume our text, not the restored one
         else:
-            ok, got = _poll_readback(atspi, obj, text)
+            ok, got = _poll_readback(atspi, obj, text, before)
     except (X11Error, OSError, ValueError) as e:
         return _fail("fill", "paste_failed", f"XTEST input failed: {e}", "foreground",
                      path=path, verified=False, effect="suspected_noop")
@@ -1097,13 +1099,11 @@ def fill_x11(
     )
 
 
-def _poll_readback(atspi, obj, text: str) -> tuple[bool, str]:
-    want, got = norm_text(text), ""
+def _poll_readback(atspi, obj, text: str, before: str) -> tuple[bool, str]:
     end = time.perf_counter() + PASTE_POLL
     while True:
         got = read_element_text(atspi, obj)
-        seen = norm_text(got)
-        if (want in seen) if want else not seen:  # a web field may reflow spaces
+        if shows_written(got, text, before):
             return True, got
         if time.perf_counter() >= end:
             return False, got

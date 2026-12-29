@@ -270,6 +270,173 @@ class ListBoxRowTest(unittest.TestCase):
         self.assertEqual(tree.verify_fresh(row), (True, ""))
 
 
+CHECKBOX, RADIO_BUTTON, TREE_ITEM, TABLE_CELL, TABLE, LIST_BOX_ROLE = 7, 44, 91, 56, 55, 98
+
+
+class RichTree(Tree):
+    """``Tree`` that also answers relations, children and attributes, like a real AT-SPI peer."""
+
+    def __init__(self, nodes, listed, relations=None):
+        super().__init__(nodes, listed)
+        self.relations = relations or {}
+
+    def _answer(self, o, iface, method, args):
+        if method == "GetRelationSet":
+            target = self.relations.get(o[1])
+            return ([(RELATION_LABELLED_BY, [("app", target)])],) if target else ([],)
+        if method == "GetChildren":
+            return ([("app", p) for p, n in self.nodes.items() if o[1] in n[3]],)
+        if method == "GetAttributes":
+            return ({},)
+        return super()._answer(o, iface, method, args)
+
+
+RELATION_LABELLED_BY = 2
+WINDOW = OpaqueAppDriver().windows[0]
+
+
+@unittest.skipIf(atspi_mod.GLib is None, "needs gi")
+class ListAndMarkNamesTest(unittest.TestCase):
+    def read(self, nodes, listed, relations=None):
+        return RichTree(nodes, listed, relations).inspect_window_mapped(WINDOW).elements
+
+    def test_a_checkbox_takes_the_label_it_points_to(self):
+        nodes = {"/cb": (CHECKBOX, "", (10, 10, 20, 20), []),
+                 "/l": (LABEL, "Acepto los términos", (40, 10, 150, 20), [])}
+        (cb,) = self.read(nodes, ["/cb"], {"/cb": "/l"})
+        self.assertEqual((cb.role, cb.label), ("checkbox", "Acepto los términos"))
+        self.assertEqual(cb.attributes["label_from"], "label")
+
+    def test_a_radio_button_takes_a_sibling_label_on_either_side(self):
+        for lx in (40, 0):
+            with self.subTest(lx=lx):
+                nodes = {
+                    "/box": (PANEL, "", (0, 0, 260, 80), ["/r", "/l"]),
+                    "/r": (RADIO_BUTTON, "", (120, 20, 20, 20), []),
+                    "/l": (LABEL, "Opción única", (lx, 20, 100, 20), []),
+                }
+                (radio,) = self.read(nodes, ["/r"])
+                self.assertEqual((radio.role, radio.label), ("radio button", "Opción única"))
+
+    def test_a_checkbox_takes_a_child_label_inside_it(self):
+        nodes = {
+            "/box": (PANEL, "", (0, 0, 260, 80), ["/cb"]),
+            "/cb": (CHECKBOX, "", (10, 20, 160, 24), ["/l"]),
+            "/l": (LABEL, "Recordarme", (30, 22, 100, 20), []),
+        }
+        (cb,) = self.read(nodes, ["/cb"])
+        self.assertEqual((cb.role, cb.label), ("checkbox", "Recordarme"))
+
+    def test_a_list_item_takes_a_sibling_label(self):
+        nodes = {
+            "/list": (LIST_BOX, "", (0, 0, 300, 200), ["/row", "/l"]),
+            "/row": (LIST_ITEM, "", (0, 40, 160, 36), []),
+            "/l": (LABEL, "Documentos", (170, 40, 90, 36), []),
+        }
+        (row,) = self.read(nodes, ["/row"])
+        self.assertEqual((row.role, row.label), ("list item", "Documentos"))
+        self.assertTrue(row.attributes["pointer_only"])
+
+    def test_tree_and_table_rows_take_child_or_labelled_by_labels(self):
+        for role in (TREE_ITEM, TABLE_CELL):
+            with self.subTest(role=role):
+                nodes = {
+                    "/table": (TABLE, "", (0, 0, 300, 200), ["/row", "/l"]),
+                    "/row": (role, "", (10, 20, 220, 24), []),
+                    "/l": (LABEL, "Fila con texto", (30, 22, 120, 20), []),
+                }
+                (row,) = self.read(nodes, ["/row"])
+                self.assertEqual(row.label, "Fila con texto")
+                self.assertTrue(row.attributes.get("row_text"))
+
+    def test_a_table_cell_takes_the_label_it_points_to(self):
+        nodes = {
+            "/table": (TABLE, "", (0, 0, 300, 200), ["/cell"]),
+            "/cell": (TABLE_CELL, "", (10, 20, 220, 24), []),
+            "/l": (LABEL, "Nombre", (30, 22, 120, 20), []),
+        }
+        (cell,) = self.read(nodes, ["/cell"], {"/cell": "/l"})
+        self.assertEqual(cell.label, "Nombre")
+        self.assertEqual(cell.attributes["label_from"], "label")
+
+
+@unittest.skipIf(atspi_mod.GLib is None, "needs gi")
+class TruncatedReadMessageTest(unittest.TestCase):
+    def test_a_cut_walk_that_found_nothing_does_not_say_no_controls_exist(self):
+        class Cut(Tree):
+            def _collect(self, obj, app, seen, max_nodes=350, *, max_bulk=200):
+                self.walked, self.bulk_cut, self.cut, self.tree = True, False, True, {}
+                return []
+
+        snap = Cut({}, []).inspect_window_mapped(WINDOW)
+        self.assertTrue(snap.truncated)
+        self.assertEqual(snap.note, atspi_mod.PARTIAL_NOTE)
+        self.assertNotIn("no controls exposed", snap.note)
+
+    def test_a_read_that_was_skipped_says_so_in_the_screen_and_the_step(self):
+        class Skipped(OpaqueAppDriver):
+            def inspect(self, window=None, *, seen_only=True, max_elements=200):
+                return Snapshot("", window, [], note="demo did not answer within 1.5s; skipped")
+
+        for mode in ("structured", "auto"):
+            with self.subTest(mode=mode):
+                out = make_runner(Skipped()).run(
+                    [{"op": "focus", "window": T3_ID}, {"op": "read_screen", "mode": mode}],
+                    return_image="never")
+                self.assertIn("skipped", out["steps"][1]["message"])
+                self.assertNotIn("0 accessible elements", out["steps"][1]["message"])
+                if mode == "structured":
+                    self.assertIn("skipped", out["screen_text"])
+
+    def test_a_missing_click_reports_that_controls_were_not_read(self):
+        class Skipped(OpaqueAppDriver):
+            def inspect(self, window=None, *, seen_only=True, max_elements=200):
+                return Snapshot("", window, [], note="demo did not answer within 1.5s; skipped")
+
+        out = make_runner(Skipped()).run(
+            [{"op": "focus", "window": T3_ID}, {"op": "click_text", "match": "Zzz"}],
+            return_image="never")
+        self.assertEqual(out["error_code"], "text_not_found")
+        self.assertIn("skipped", out["steps"][1]["message"])
+
+    def test_the_fallback_note_does_not_blame_a_partial_or_slow_read_on_the_app(self):
+        for why in ("partial: the window is too big to read whole; some controls are missing",
+                    "demo answered slowly; result may be partial"):
+            with self.subTest(why=why):
+                note = CaptureMessageTest.fallback_note(self, why)
+                self.assertNotIn("did not expose", note)
+                self.assertIn(why, note)
+
+
+class PressFailureMessageTest(unittest.TestCase):
+    def test_a_pointer_press_that_fails_says_which_control_failed(self):
+        class Driver:
+            reports_modal = False
+
+            def list_windows(self):
+                return [WINDOW]
+
+            def verify_element_fresh(self, element):
+                return True, ""
+
+            def focus_window(self, window_id):
+                return ActionResult(True, "focus_window")
+
+            def click_xy(self, x, y, **kw):
+                return ActionResult(False, "click_xy", code="pointer_failed", message="XTest refused")
+
+        engine = KesselEngine(Driver())
+        g = (10.0, 20.0, 100.0, 30.0)
+        el = Element(1, "list item", "Acepto", rect=Rect(*g, global_rect=g),
+                     attributes={"pointer_only": True, "click_at": (0.5, 0.5)})
+        snap = engine.snapshots.register(Snapshot("s", WINDOW, [el]))
+        res = engine.press(0, snapshot_id=snap.snapshot_id, delivery_mode="foreground")
+        self.assertFalse(res.ok)
+        self.assertEqual((res.action, res.code), ("press", "pointer_failed"))
+        self.assertIn("'Acepto'", res.message)
+        self.assertIn("XTest refused", res.message)
+
+
 class CaptureMessageTest(unittest.TestCase):
     def test_a_screenshot_does_not_say_the_window_has_no_controls(self):
         server = McpServer(KesselEngine(OpaqueAppDriver()), sleep_fn=lambda _: None)

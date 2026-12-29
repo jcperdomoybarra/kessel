@@ -281,8 +281,10 @@ class KesselEngine:
         )
         if not snapshot.elements and fallback_visual:
             visual = self.driver.capture_visual(window or snapshot.window, annotate_som=True)
-            why, said = snapshot.note, VISUAL_FALLBACK_NOTE
-            if any(s in why for s in ("window not found", "did not answer")):  # never really asked
+            why, said = snapshot.note or "", VISUAL_FALLBACK_NOTE
+            # Only say the app exposed nothing when it really was asked and answered. A missing window, a
+            # skipped/timed-out read or a cut-off walk means the controls were not read.
+            if why and not why.startswith("no controls exposed") and "AT-SPI bus unreachable" not in why:
                 said = f"Accessible controls could not be read ({why}); a visual capture was used instead."
             visual.note = f"{said} {visual.note}".strip()
             snapshot = visual
@@ -397,7 +399,12 @@ class KesselEngine:
                 return fail(focused.code or "focus_failed", "is in a window that did not take the focus")
         done = self.driver.click_xy(box[0] + spot[0] * box[2], box[1] + spot[1] * box[3], delivery_mode=delivery_mode)
         if not done.ok:
-            return done
+            return ActionResult(
+                ok=False, action="press", code=done.code or "action_failed", path="pointer",
+                delivery_mode=delivery_mode,
+                message=f"Could not click '{element.label}' with the pointer: {done.message or done.action}.",
+                data=done.data,
+            )
         return ActionResult(ok=True, action="press", path="pointer", delivery_mode=delivery_mode,
                             effect="unverifiable", message=f"Clicked '{element.label}' with the pointer.")
 

@@ -18,19 +18,19 @@ Congelación de funciones y QA. Lo que entra en v1.0.0 está hecho y probado; lo
 
 Nada de esto bloquea v1.0.0.
 
-- [ ] 34 Pasos lentos
-  - [ ] Pulsar por texto en Designer (1,7 a 2,8 s) y búsquedas fallidas (1,4 a 1,7 s)
-  - [ ] Lectura de ventanas grandes de Qt (hasta 3,2 s) y el clic de 13,7 s
-  - [ ] Espera de pantalla quieta (siempre 1,7 a 2,7 s)
+- [~] 34 Pasos lentos
+  - [~] Pulsar por texto en Designer (1,7 a 2,8 s) y búsquedas fallidas (1,4 a 1,7 s) *(optimizado en runner/OCR; falta medir en vivo)*
+  - [~] Lectura de ventanas grandes de Qt (hasta 3,2 s) y el clic de 13,7 s *(optimizado D-Bus/PID/Parent/timeouts; falta reproducir en vivo)*
+  - [x] Espera de pantalla quieta (siempre 1,7 a 2,7 s)
   - [x] Abrir Electron (4 a 12 s) y la espera agotada del Analizador de disco
 - [~] 38 Electron: sin controles por defecto
   - [x] Pedir la accesibilidad de Chromium al abrir (solo apps Electron; un navegador se abre sin el indicador)
   - [x] Interruptores sin nombre; comprobar texto también en los controles
-  - [~] Primera escritura en segundo plano
-- [~] 40 Avisos falsos y textos mal elegidos
+  - [~] Primera escritura en segundo plano *(paridad en Hyprland + verificación `shows_written()` en X11/Hyprland; falta prueba en vivo con Electron)*
+- [x] 40 Avisos falsos y textos mal elegidos
   - [x] «Fallido» cuando sí abrió el aviso (Qt)
   - [x] Trozos de texto de la imagen en vez del control exacto
-  - [~] Listas y casillas sin leer; mensajes engañosos
+  - [x] Listas y casillas sin leer; mensajes engañosos
 - [ ] 13 Otros escritorios (KDE y GNOME: implementados y con pruebas unitarias, falta QA en vivo)
   - [ ] KDE
   - [ ] GNOME

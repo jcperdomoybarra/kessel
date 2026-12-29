@@ -3,8 +3,9 @@
 Keystrokes go through the driver's :class:`WlVirtualKeyboard`; ``wtype`` is the fallback when there is none or
 the text has characters outside the keyboard layout.
 
-Every keyboard or clipboard fallback requires ``delivery_mode == "foreground"`` and, when it
-targets a field, verified focus (AT-SPI ``FOCUSED`` + Hyprland active PID + same window title).
+Every keyboard or clipboard fallback requires ``delivery_mode == "foreground"`` (except ``fill`` on a Chromium
+field of the active window) and, when it targets a field, verified focus (AT-SPI ``FOCUSED`` + Hyprland active PID +
+same window title).
 """
 
 from __future__ import annotations
@@ -25,9 +26,11 @@ from ..linux_common.atspi_actions import (  # noqa: F401  (re-exports: the old p
     grab_atspi_focus,
     has_atspi_focus,
     is_editable,
+    is_writable_web_field,
     norm_text as _norm,
     press_atspi,
     read_element_text,
+    shows_written,
     top_window_name,
     try_set_text_contents,
     variant as _variant,
@@ -240,6 +243,19 @@ def has_focus(atspi, obj: tuple[str, str], hypr) -> bool:
         return False
 
 
+def _chromium_field_in_front(atspi, hypr, obj: tuple[str, str], window_id: str | None) -> bool:
+    """A writable field of a Chromium page (which has no EditableText) whose window is the active one: focusing it
+    and typing changes nothing about which window the user is in."""
+    try:
+        active = hypr.active_window()
+        if not (window_id and active.get("address") == window_id and active.get("pid") == atspi.pid_of(obj[0])
+                and is_writable_web_field(atspi, obj)):
+            return False
+        return same_title(top_window_name(atspi, obj), str(active.get("title") or ""))
+    except ATSPI_ERRORS:  # HyprlandError is a RuntimeError
+        return False
+
+
 def take_focus(
     atspi, obj: tuple[str, str], hypr, window_id: str | None = None, wait: float = 0.25
 ) -> bool:
@@ -319,13 +335,17 @@ def fill_atspi(
             message=f"Filled '{element.label}' via EditableText and sent Enter.",
         )
 
-    # 2) Keyboard fallback: foreground only, never without verified focus.
+    # 2) Keyboard fallback: never without verified focus. In background only where it takes the focus from nobody.
+    focused_already = False
     if delivery_mode != "foreground":
-        return ActionResult(
-            ok=False, action="fill", code="foreground_required", delivery_mode=delivery_mode,
-            message="Widget does not support background EditableText; retry with "
-            "delivery_mode='foreground'.",
-        )
+        focused_already = not submit and _chromium_field_in_front(atspi, hypr, obj, window_id)
+        if not focused_already:
+            return ActionResult(
+                ok=False, action="fill", code="foreground_required", delivery_mode=delivery_mode,
+                message="Widget does not support background EditableText; retry with "
+                "delivery_mode='foreground'.",
+            )
+        window_id = None  # it is the active window: nothing is activated
     if not take_focus(atspi, obj, hypr, window_id):
         try:
             _do_action(atspi, obj)
@@ -337,6 +357,7 @@ def fill_atspi(
                 message="Target field did not gain verified focus; no keys sent.",
             )
 
+    before = read_element_text(atspi, obj)
     ok, got, typed = False, "", False
     prev, touched = None, False
     try:
@@ -350,12 +371,10 @@ def fill_atspi(
             elif "\n" not in text and "\r" not in text:  # typed newlines would act as Enter
                 typed = _keystrokes(CLEAR_FIELD, keyboard) and _keystrokes(["--", text], keyboard)
         if typed:
-            want = _norm(text)
             end = time.perf_counter() + PASTE_POLL
             while True:
                 got = read_element_text(atspi, obj)
-                seen = _norm(got)
-                if (want in seen) if want else not seen:  # a web field may reflow spaces
+                if shows_written(got, text, before):
                     ok = True
                     break
                 if time.perf_counter() >= end:
@@ -377,12 +396,15 @@ def fill_atspi(
         err = _submit(atspi, hypr, obj, window_id, "wtype_paste", got, keyboard)
         if err:
             return err
+    how = "pasting"
+    if focused_already:
+        how += " (its window already had the focus)"
     return ActionResult(
         ok=ok, action="fill", verified=ok, effect="confirmed" if ok else "suspected_noop",
         path="wtype_paste", delivery_mode="foreground", readback=got,
         code=None if ok else "not_verified",
         message=(
-            f"Filled '{element.label}' by pasting{' and sent Enter' if submit else ''}."
+            f"Filled '{element.label}' by {how}{' and sent Enter' if submit else ''}."
             if ok else "Keys were sent but the field does not show the text."
         ),
     )

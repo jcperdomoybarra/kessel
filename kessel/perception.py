@@ -15,6 +15,7 @@ import os
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -405,12 +406,35 @@ def _merge_coloured(lines: list[OcrLine], extra: list[tuple[OcrLine, tuple[int, 
     return out
 
 
+_COLOURED_CACHE: OrderedDict[tuple, list[tuple[OcrLine, tuple[int, int, int, int]]]] = OrderedDict()
+_COLOURED_CACHE_LOCK = threading.Lock()
+_COLOURED_CACHE_MAX = 4
+
+
+def _ocr_coloured_cached(png_bytes: bytes, tesseract_bin: str) -> list[tuple[OcrLine, tuple[int, int, int, int]]]:
+    """``_ocr_coloured`` remembered per pixels/binary/implementation: a fallback tesseract_x2 read of the same
+    frame does not scan and OCR every coloured fill a second time."""
+    fn = _ocr_coloured
+    key = (hashlib.sha256(png_bytes).digest(), tesseract_bin, fn)
+    with _COLOURED_CACHE_LOCK:
+        if key in _COLOURED_CACHE:
+            _COLOURED_CACHE.move_to_end(key)
+            return list(_COLOURED_CACHE[key])
+    found = fn(png_bytes, tesseract_bin)
+    with _COLOURED_CACHE_LOCK:
+        _COLOURED_CACHE[key] = list(found)
+        _COLOURED_CACHE.move_to_end(key)
+        while len(_COLOURED_CACHE) > _COLOURED_CACHE_MAX:
+            _COLOURED_CACHE.popitem(last=False)
+    return found
+
+
 def _ocr_tesseract(png_bytes: bytes, min_conf: float, tesseract_bin: str, *, enlarge: bool = False) -> list[OcrLine]:
     extra: list[tuple[OcrLine, tuple[int, int, int, int]]] = []
 
     def coloured() -> None:
         try:
-            extra.extend(_ocr_coloured(png_bytes, tesseract_bin))
+            extra.extend(_ocr_coloured_cached(png_bytes, tesseract_bin))
         except Exception:  # no PIL/numpy, an odd image: the full read stands on its own
             pass
 
