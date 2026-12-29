@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, MutableMapping, TextIO
 
 from kessel import __version__
+from kessel.adapters.mcp.annotate import ANNOTATE_TOOL_DEF, is_annotate_available, send_annotate
 from kessel.adapters.mcp.launch import (APP_ENV_PREFIX, find_secret_prompt, is_secret_prompt, normalize_app_key,
                                         opened_since, prompt_note, prompt_only_message, resolve_launch_command,
                                         spawn_detached)
@@ -268,6 +269,8 @@ _SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOL_DEFINITIONS}
 _SCHEMAS["kessel_run"] = {**_SCHEMAS["kessel_run"], "properties": {
     **_SCHEMAS["kessel_run"]["properties"],
     "return_image": {"type": "string", "enum": list(RETURN_IMAGE_MODES), "default": "on_failure"}}}
+# Optional tool: validated whenever called, but advertised only while the pizarra socket exists.
+_SCHEMAS["kessel_annotate"] = ANNOTATE_TOOL_DEF["inputSchema"]
 
 
 class RpcError(Exception):
@@ -480,18 +483,21 @@ class McpServer:
             "kessel_click_xy": self._click_xy,
             "kessel_scroll": self._scroll,
             "kessel_media": self._media,
+            "kessel_annotate": self._annotate,
         }
         if allowed_tools is not None:
             allow = {name.strip() for name in allowed_tools if name and name.strip()}
             self.tool_definitions = [t for t in TOOL_DEFINITIONS if t["name"] in allow]
             self.tools = {k: v for k, v in all_tools.items() if k in allow}
+            self._annotate_enabled = "kessel_annotate" in allow
         else:
             self.tool_definitions = TOOL_DEFINITIONS
             self.tools = all_tools
+            self._annotate_enabled = True
         self.methods: dict[str, Callable[[dict[str, Any]], Any]] = {
             "initialize": self._initialize,
             "ping": lambda p: {},
-            "tools/list": lambda p: {"tools": self.tool_definitions},
+            "tools/list": self._tools_list,
             "tools/call": self._tools_call,
         }
 
@@ -502,6 +508,11 @@ class McpServer:
         version = wanted if wanted in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
         return {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "kessel", "version": __version__}, "instructions": INSTRUCTIONS}
+
+    def _tools_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self._annotate_enabled and is_annotate_available():
+            return {"tools": [*self.tool_definitions, ANNOTATE_TOOL_DEF]}
+        return {"tools": self.tool_definitions}
 
     def _tools_call(self, params: dict[str, Any]) -> dict[str, Any]:
         name, arguments = params.get("name"), params.get("arguments")
@@ -930,6 +941,20 @@ class McpServer:
         if player := args.get("player"):
             states = [s for s in states if player.casefold() in s.player.casefold()]
         return _content([_text(_compact([s.to_dict() for s in states]))], False)
+
+    def _annotate(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not is_annotate_available():
+            message = "pizarra overlay socket is not active"
+            return _content([_text(_compact({"ok": False, "error": message, "message": message}))], True)
+        if args.get("action", "draw") == "draw" and (args.get("x") is None or args.get("y") is None):
+            raise RpcError(INVALID_PARAMS, "kessel_annotate: x and y are required for action='draw'.")
+        try:
+            response = send_annotate(dict(args))
+        except (OSError, ValueError) as e:
+            message = f"pizarra overlay socket error: {e}"
+            return _content([_text(_compact({"ok": False, "error": message, "message": message}))], True)
+        is_error = isinstance(response, dict) and response.get("ok") is False
+        return _content([_text(_compact(response))], is_error)
 
     # -- JSON-RPC 2.0 -------------------------------------------------------------
 
