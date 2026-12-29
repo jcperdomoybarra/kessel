@@ -109,6 +109,15 @@ BarWidget {
     onFileChanged: root.refresh()
   }
 
+  // Adaptive fallback: FileView can fire before the browser binds its port or miss atomic replaces.
+  Timer {
+    id: pollTimer
+    interval: root.cdpEnabled ? (root.cdpReachable ? 3000 : 1000) : 5000
+    running: !root.busy
+    repeat: true
+    onTriggered: root.refresh()
+  }
+
   Timer {
     id: overlayHideTimer
     interval: 3000

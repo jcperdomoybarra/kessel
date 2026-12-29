@@ -162,24 +162,25 @@ kessel doctor
 ```bash
 python3 ~/.local/share/kessel/src/install.py --yes --harness opencode --ocr-lang fra --with-omarchy-plugin
 python3 ~/.local/share/kessel/src/install.py --dry-run
-python3 ~/.local/share/kessel/src/install.py --uninstall
+kessel uninstall            # works for any install method; see "Uninstall" below
 ```
 
 | Command | Purpose |
 |---|---|
 | `kessel doctor` | Check the install and report anything missing. |
 | `kessel setup [--dry-run] [--harness NAME] [--install-deps] [--uninstall]` | Wire (or unwire) `kessel serve-mcp` and the skill in your harnesses. |
+| `kessel uninstall [--purge] [--yes] [--dry-run]` | Remove Kessel (Lite) or everything (`--purge`), from any install method. |
 | `kessel cdp on\|off\|status` | Toggle Chrome DevTools Protocol for browsers. |
 | `kessel-omarchy-install [--dry-run] [--uninstall]` | Install or remove the Omarchy bar widget and passive Wayland overlay. |
 
 ## Uninstall (Lite vs Purge)
 
-Both modes accept `--dry-run` (print every planned removal, change nothing) and `--manual` (ask `[Y/n]` before each step).
+Use `kessel uninstall`. It works however you installed Kessel (the installer, an editable clone such as `~/Projects/kessel`, a wheel) and does not need `install.py` on disk. Both modes accept `--dry-run` (print every planned removal, change nothing) and `--yes` (skip the confirmation; required without a terminal). `install.py --uninstall` / `--purge` do the same and also accept `--manual`; the installer keeps a copy at `~/.local/share/kessel/install.py` as a fallback.
 
 **Uninstall (Lite)** keeps your data:
 
 ```bash
-python3 ~/.local/share/kessel/src/install.py --uninstall
+kessel uninstall
 ```
 
 - Removes: the Omarchy bar widget (if installed), Kessel's entries and skill in your harnesses (`kessel setup --uninstall`), the symlinks `~/.local/bin/kessel` and `~/.local/bin/kessel-omarchy-install`, and the venv `~/.local/share/kessel/venv`.
@@ -188,10 +189,11 @@ python3 ~/.local/share/kessel/src/install.py --uninstall
 **Purge (zero-trace)** leaves nothing of Kessel behind:
 
 ```bash
-python3 ~/.local/share/kessel/src/install.py --purge        # same as --uninstall --purge
+kessel uninstall --purge
 ```
 
-- Removes everything Lite removes, plus (in this order, data dir last so it works even when run from `~/.local/share/kessel/src/install.py`):
+- A git clone is only deleted if it lives inside `~/.local/share/kessel`; a clone elsewhere (`~/Projects/kessel`) is yours to remove.
+- Removes everything Lite removes, plus (in this order, data dir last so it works even when run from `~/.local/share/kessel/src`):
   - `$XDG_RUNTIME_DIR/kessel-overlay.sock`
   - the `<file>.kessel.bak*` backups next to the five harness configs Kessel edits (`~/.claude.json`, `~/.config/opencode/opencode.json`, `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`, `~/.hermes/config.yaml`). Your own configs are never touched.
   - `~/.config/kessel` (`$XDG_CONFIG_HOME/kessel`)

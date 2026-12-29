@@ -583,6 +583,16 @@ class ClientTests(TempEnvCase):
         ids = [t["id"] for t in self.client.list_targets()]
         self.assertEqual(ids, ["T1", "T2"])
 
+    def test_targets_use_realistic_http_timeout(self) -> None:
+        self.assertEqual(self.client.probe_timeout, 0.15)
+        with mock.patch.object(cdp, "_http_get_json", return_value=[]) as get:
+            self.client.list_targets()
+        self.assertGreaterEqual(get.call_args.args[3], 1.0)
+        fast = CdpClient(config=self.cfg, command_timeout=0.4)
+        with mock.patch.object(cdp, "_http_get_json", return_value=[]) as get:
+            fast.list_targets()
+        self.assertEqual(get.call_args.args[3], 0.4)
+
     def test_list_targets_unreachable_returns_empty(self) -> None:
         self.assertEqual(CdpClient(config=CdpConfig(enabled=True, port=1)).list_targets(), [])
 
@@ -907,6 +917,15 @@ class ScriptTests(unittest.TestCase):
             self.assertTrue(js.startswith(f"/*kessel:{marker}*/"), name)
             for a, b in ("()", "{}", "[]"):
                 self.assertEqual(js.count(a), js.count(b), f"{name} {a}{b}")
+
+    def test_collect_keeps_opacity_zero_toggle_with_visible_label(self) -> None:
+        js = cdp._COLLECT_JS
+        self.assertIn("parseFloat(cs.opacity)===0&&!visibleLabelToggle(el,r)", js)
+        fn = js[js.index("function visibleLabelToggle"):js.index("var nodes=")]
+        for needle in ("'checkbox'", "'radio'", "r.width<12", "r.height<12", "el.labels",
+                       "ls.display!=='none'", "ls.visibility!=='hidden'", "parseFloat(ls.opacity)>0",
+                       "lr.width>0", "lr.height>0"):
+            self.assertIn(needle, fn)
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ from kessel.core import cdp as cdp_mod
 from kessel.core.cdp import CdpConfig, CdpError, CdpSecurityError, close_cdp_browser
 from kessel.core.engine import KesselEngine
 from kessel.core.safety import RiskGuard
-from kessel.core.types import ActionResult
+from kessel.core.types import ActionResult, Element
 from tests.unit.test_modal_dialogs import CLICK_DISCARD, DIALOG, FOCUS, ModalDriver, dialog, runner_for
 from tests.unit.test_mtp_runner import T3_ID, OpaqueAppDriver
 from tests.unit.stdio_mock import StdioMockDriver
@@ -79,6 +79,57 @@ class CloseCdpBrowserTests(unittest.TestCase):
         (self.proc / "self").mkdir()
         self.assertEqual(cdp_mod.isolated_browser_pids(self.profile, self.proc), [10])
         self.assertEqual(cdp_mod.isolated_browser_pids(self.profile, self.tmp / "missing"), [])
+
+    def spawn_raw(self, pid: int, raw: bytes) -> None:
+        d = self.proc / str(pid)
+        d.mkdir()
+        (d / "cmdline").write_bytes(raw)
+
+    def pids(self) -> list[int]:
+        return cdp_mod.isolated_browser_pids(self.profile, self.proc)
+
+    def test_isolated_browser_pids_chromium_space_joined_argv(self):
+        flag = f"--user-data-dir={self.profile}"
+        self.spawn_raw(40, f"/opt/brave-bin/brave --remote-debugging-port=9222 {flag} --no-first-run".encode() + b"\0\0")
+        self.spawn_raw(41, f"/opt/brave-bin/brave {flag}".encode() + b"\0")  # flag at the end
+        self.spawn_raw(42, f"{flag} --foo".encode() + b"\0")  # flag at the start
+        self.assertEqual(self.pids(), [40, 41, 42])
+
+    def test_isolated_browser_pids_space_joined_rejects_prefix_collision(self):
+        flag = f"--user-data-dir={self.profile}"
+        self.spawn_raw(50, f"/opt/brave-bin/brave {flag}-2 --x".encode() + b"\0")
+        self.spawn_raw(51, f"/opt/brave-bin/brave {flag}/sub".encode() + b"\0")
+        self.spawn_raw(52, f"/opt/brave-bin/brave x{flag}".encode() + b"\0")
+        self.assertEqual(self.pids(), [])
+
+    def test_isolated_browser_pids_nul_separated_rejects_prefix_collision(self):
+        self.spawn(55, "brave", f"--user-data-dir={self.profile}-2")
+        self.spawn(56, "brave", "--user-data-dir", f"{self.profile}-2")
+        self.assertEqual(self.pids(), [])
+
+    def test_isolated_browser_pids_supports_paths_with_spaces(self):
+        self.profile = self.tmp / "my profile dir"
+        flag = f"--user-data-dir={self.profile}"
+        self.spawn_raw(60, f"/opt/brave-bin/brave {flag} --x".encode() + b"\0")
+        self.spawn(61, "brave", flag, "--x")
+        self.spawn_raw(62, f"/opt/brave-bin/brave --user-data-dir={self.tmp}/my --x".encode() + b"\0")
+        self.assertEqual(self.pids(), [60, 61])
+
+    def test_isolated_browser_pids_two_arg_form(self):
+        self.spawn(70, "brave", "--user-data-dir", str(self.profile), "--x")
+        self.spawn(71, "brave", "--user-data-dir", "/elsewhere", str(self.profile))
+        self.assertEqual(self.pids(), [70])
+
+    def test_isolated_browser_pids_ignores_shell_and_python_wrappers(self):
+        flag = f"--user-data-dir={self.profile}"
+        self.spawn(80, "bash", "-c", f"brave {flag}")
+        self.spawn(81, "python3", "-c", f"print('{flag}')")
+        self.assertEqual(self.pids(), [])
+
+    def test_isolated_browser_pids_skips_own_pid(self):
+        self.spawn(os.getpid(), "brave", f"--user-data-dir={self.profile}")
+        self.spawn(90, "brave", f"--user-data-dir={self.profile}")
+        self.assertEqual(self.pids(), [90])
 
     def test_not_running_touches_nothing(self):
         self.spawn(20, "brave", "--user-data-dir=/home/u/.config/BraveSoftware/Brave-Browser")
@@ -166,6 +217,35 @@ class CloseCdpBrowserTests(unittest.TestCase):
             close_cdp_browser(CdpConfig(host="10.0.0.5", profile_dir=str(self.profile)),
                               proc_root=self.proc, kill=self.kill)
         self.assertEqual(self.killed, [])
+
+
+# -- inspect_window single-tab fallback ----------------------------------------------
+
+
+class InspectWindowTitleLagTests(unittest.TestCase):
+    TAB = {"id": "T1", "type": "page", "title": "New Page", "url": "https://new/",
+           "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/T1"}
+    DATA = {"w": 1000, "h": 700, "elements": [
+        {"id": "k1", "role": "button", "label": "Go", "x": 1, "y": 2, "w": 30, "h": 10}]}
+
+    def inspect(self, pid: int, isolated: list[int]):
+        client = cdp_mod.CdpClient(config=CdpConfig(enabled=True, profile_dir="/tmp/kessel-isolated-profile"))
+        window = cdp_mod.Window(id="0x1", pid=pid, app="brave", title="Old Title - Brave")
+        with mock.patch.object(client, "_targets", return_value=[dict(self.TAB)]), \
+                mock.patch.object(cdp_mod, "isolated_browser_pids", return_value=isolated), \
+                mock.patch.object(cdp_mod, "CdpWebSocket") as ws, \
+                mock.patch.object(client, "_eval", return_value=self.DATA):
+            ws.return_value.__enter__.return_value = object()
+            return client.inspect_window(window)
+
+    def test_isolated_single_tab_with_lagging_title_falls_back_to_the_only_target(self):
+        snap = self.inspect(pid=42, isolated=[41, 42])
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap.mode, "cdp")
+        self.assertEqual(snap.elements[0].attributes["cdp_target_id"], "T1")
+
+    def test_personal_browser_with_non_matching_title_never_gets_cdp(self):
+        self.assertIsNone(self.inspect(pid=99, isolated=[41, 42]))
 
 
 # -- kessel cdp off / toggle ----------------------------------------------------------
@@ -333,6 +413,36 @@ class CloseOpTests(unittest.TestCase):
         out = runner.run([CLICK_DISCARD])
         self.assertTrue(out["ok"], out)
         self.assertNotIn(DIALOG, [w.id for w in driver.windows])
+
+    def test_in_window_close_prompt_raises_close_dialog_open_and_binds_window_and_snapshot(self):
+        buttons = [Element(i, "button", label) for i, label in enumerate(("Cancel", "Discard", "Save"))]
+        driver = NativeCloseDriver(closes=False, elements=buttons)
+        runner = runner_for(driver)
+        out = runner.run([FOCUS, {"op": "close", "wait_s": 0.5}])
+        self.assertEqual(out["error_code"], "close_dialog_open", out)
+        message = out["steps"][1]["message"]
+        for label in ("Cancel", "Discard", "Save"):
+            self.assertIn(label, message)
+        self.assertIn("click_text", message)
+        self.assertEqual(runner.ctx.window_id, T3_ID)
+        self.assertEqual([e.label for e in runner.ctx.last_snapshot.elements], ["Cancel", "Discard", "Save"])
+
+    def test_spanish_prompt_and_unrelated_buttons(self):
+        spanish = [Element(0, "push button", "Cancelar"), Element(1, "push button", "No guardar")]
+        out = runner_for(NativeCloseDriver(closes=False, elements=spanish)).run([FOCUS, {"op": "close", "wait_s": 0.3}])
+        self.assertEqual(out["error_code"], "close_dialog_open", out)
+        unrelated = [Element(0, "button", "Cancel"), Element(1, "button", "Settings"), Element(2, "button", "Help")]
+        out = runner_for(NativeCloseDriver(closes=False, elements=unrelated)).run([FOCUS, {"op": "close", "wait_s": 0.3}])
+        self.assertEqual(out["error_code"], "window_still_open", out)
+        lone = [Element(0, "button", "Save"), Element(1, "button", "Open")]
+        out = runner_for(NativeCloseDriver(closes=False, elements=lone)).run([FOCUS, {"op": "close", "wait_s": 0.3}])
+        self.assertEqual(out["error_code"], "window_still_open", out)
+
+    def test_inspect_failure_falls_back_to_window_still_open(self):
+        driver = NativeCloseDriver(closes=False)
+        driver.inspect = mock.Mock(side_effect=RuntimeError("at-spi gone"))
+        out = runner_for(driver).run([FOCUS, {"op": "close", "wait_s": 0.3}])
+        self.assertEqual(out["error_code"], "window_still_open", out)
 
     def test_blocking_modal_is_ignored_by_drivers_that_do_not_report_modality(self):
         driver = NativeCloseDriver(closes=False)

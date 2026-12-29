@@ -475,6 +475,38 @@ def remove_step(label: str, path: Path, *, tree: bool = False) -> Step:
     return Step(label, f"rm {'-r ' if tree else ''}{path}", remove)
 
 
+def data_dir_of(args, ctx: setup_cmd.Context) -> Path:
+    xdg = ctx.env.get("XDG_DATA_HOME")
+    return args.data_dir or (Path(xdg) if xdg else ctx.home / ".local" / "share") / "kessel"
+
+
+def keep_installer_copy(args, ctx: setup_cmd.Context) -> Callable[[], None]:
+    """Best-effort, silent: the `--purge` fallback when the clone is elsewhere (`kessel uninstall` is the primary route)."""
+    src, dst = Path(__file__).resolve(), data_dir_of(args, ctx) / "install.py"
+
+    def copy() -> None:
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if src != dst.resolve():
+                shutil.copy2(src, dst)
+        except OSError:
+            pass
+
+    return copy
+
+
+def with_installer_copy(step: Step, copy: Callable[[], None]) -> Step:
+    """Run ``step`` then ``copy`` as one step, so --manual gains no extra prompt."""
+    run = step.fn
+
+    def both() -> None:
+        if run:
+            run()
+        copy()
+
+    return Step(step.label, step.shown, both)
+
+
 def setup_args(harnesses: list[str] | None, *extra: str) -> list[str]:
     cmd = ["setup", *extra]
     for name in harnesses or []:
@@ -500,6 +532,7 @@ def install_steps(args, plan: Plan, ctx: setup_cmd.Context) -> list[Step]:
         steps.append(cmd_step("Install Kessel into the venv", ["uv", "pip", "install", "--python", str(python), str(REPO)]))
     else:
         steps.append(cmd_step("Install Kessel into the venv", [str(venv / "bin" / "pip"), "install", str(REPO)]))
+    steps[-1] = with_installer_copy(steps[-1], keep_installer_copy(args, ctx))
     steps += [link_step(venv, bin_dir, name) for name in LINKS]
 
     if args.no_deps:
@@ -554,8 +587,7 @@ def uninstall_steps(args, ctx: setup_cmd.Context) -> list[Step]:
 def purge_steps(args, ctx: setup_cmd.Context) -> list[Step]:
     """Everything Lite keeps. The data dir goes last: it may contain this very script (src/install.py)."""
     env = ctx.env
-    data_xdg = env.get("XDG_DATA_HOME")
-    data_dir = args.data_dir or (Path(data_xdg) if data_xdg else ctx.home / ".local" / "share") / "kessel"
+    data_dir = data_dir_of(args, ctx)
     config_dir = args.config_dir or ctx.config_home / "kessel"
     for path in (data_dir, config_dir):
         if path.resolve() in (Path("/"), ctx.home.resolve(), *ctx.home.resolve().parents):

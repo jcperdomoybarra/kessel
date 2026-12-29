@@ -23,7 +23,7 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -358,6 +358,77 @@ def plan_harness(h: Harness, skill: bytes, *, uninstall: bool) -> list[Change]:
 
 
 # ---------------------------------------------------------------------------
+# Competing browser / desktop automation MCP servers
+# ---------------------------------------------------------------------------
+
+COMPETING_NAMES = frozenset({
+    "browse", "browser", "browser-use", "browser_use", "browsermcp", "browserbase", "browser-tools", "chrome-devtools",
+    "chrome_devtools", "cua-driver", "playwright", "puppeteer", "selenium", "stagehand",
+})
+COMPETING_COMMAND_RE = re.compile(
+    r"playwright|puppeteer|browser[-_]?use|browsermcp|chrome-devtools|cua-driver|browserbase|stagehand|selenium|mcp-chrome",
+    re.I)
+HARNESSES_DOC = "docs/HARNESSES.md#9-avoid-competing-browser-mcp-servers"
+
+
+def _mcp_entries(h: Harness, text: str) -> list[tuple[str, str, bool]]:
+    """``(server name, command/url text, enabled)`` of every MCP server in a harness config; ``[]`` if unreadable."""
+    def from_table(table: Any) -> list[tuple[str, str, bool]]:
+        out = []
+        for name, cfg in (table.items() if isinstance(table, dict) else ()):
+            cfg = cfg if isinstance(cfg, dict) else {}
+            cmd = cfg.get("command", "")
+            parts = [*(cmd if isinstance(cmd, list) else [cmd]), *(cfg.get("args") or []), cfg.get("url", "")]
+            out.append((str(name), " ".join(map(str, parts)), cfg.get("enabled", True) is not False))
+        return out
+
+    try:
+        if h.name == "codex":
+            return from_table(tomllib.loads(text).get("mcp_servers"))
+        if h.name == "hermes":
+            lines = [ln.rstrip("\n") for ln in text.splitlines()]
+            section = _yaml_section(lines)
+            body = [ln for ln in lines[section[0] + 1:section[1]] if ln.strip() and not ln.lstrip().startswith("#")] if section else []
+            indent = min((len(ln) - len(ln.lstrip()) for ln in body), default=0)
+            entries: list[tuple[str, list[str]]] = []
+            for ln in body:
+                if len(ln) - len(ln.lstrip()) == indent and ln.strip().endswith(":"):
+                    entries.append((ln.strip()[:-1].strip("\"'"), []))
+                elif entries:
+                    entries[-1][1].append(ln.strip())
+            return [(name, " ".join(rest), True) for name, rest in entries]
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            return []
+        if h.name == "opencode":
+            return from_table(data.get("mcp"))
+        out = from_table(data.get("mcpServers"))
+        for project in (data.get("projects") or {}).values():  # Claude Code keeps per-project servers
+            out += from_table(project.get("mcpServers") if isinstance(project, dict) else None)
+        return out
+    except (ValueError, AttributeError, SetupError):  # unparsable: plan_mcp reports it for the file Kessel edits
+        return []
+
+
+def competing_browser_mcps(h: Harness, text: str | None = None) -> list[str]:
+    """Enabled browser/desktop-automation MCP servers other than Kessel in this harness's config."""
+    text = _read(h.config) if text is None else text
+    found = []
+    for name, command, enabled in _mcp_entries(h, text or ""):
+        if enabled and name != SERVER_NAME and name not in found and (
+                name.casefold() in COMPETING_NAMES or COMPETING_COMMAND_RE.search(command)):
+            found.append(name)
+    return found
+
+
+def competing_warning(harness: str, servers: Sequence[str]) -> str:
+    return (f"{harness}: warning: competing browser/desktop MCP server(s) configured: {', '.join(servers)}. "
+            f"They can make the model pick the wrong tool or fight Kessel over browser state. Disable them "
+            f"(OpenCode: \"enabled\": false under mcp.<name>; elsewhere remove the entry) and keep `kessel`. "
+            f"See {HARNESSES_DOC}")
+
+
+# ---------------------------------------------------------------------------
 # Omarchy dependencies
 # ---------------------------------------------------------------------------
 
@@ -453,14 +524,27 @@ def run_setup(args, ctx: Context | None = None) -> int:
         print(f"error: cannot read the Kessel skill: {exc}", file=ctx.err)
         return EXIT_ERROR
 
+    as_json = bool(getattr(args, "json", False))
+    json_out = ctx.out
+    if as_json:  # the stream ``ctx.out`` (stdout) carries the JSON document only
+        ctx = replace(ctx, out=ctx.err)
     table = harness_table(ctx)
     names = list(dict.fromkeys(args.harness)) if args.harness else detect_harnesses(ctx)
     prefix = "[dry-run] " if args.dry_run else ""
     status = EXIT_OK
+    conflicts: dict[str, list[str]] = {}
     if not names:
         ctx.say("No supported harness detected (claude, opencode, codex, antigravity, hermes).")
     for name in names:
         h = table[name]
+        if not args.uninstall:
+            try:
+                found = competing_browser_mcps(h)
+            except SetupError:
+                found = []
+            if found:
+                conflicts[name] = found
+                print(competing_warning(name, found), file=ctx.err)
         try:
             changes = plan_harness(h, skill, uninstall=args.uninstall)
         except SetupError as exc:
@@ -487,4 +571,8 @@ def run_setup(args, ctx: Context | None = None) -> int:
         status = max(status, handle_deps(ctx, args.ocr_lang, dry_run=args.dry_run, install=args.install_deps))
     if args.dry_run:
         ctx.say("Dry run: nothing was changed.")
+    if as_json:
+        print(json.dumps({"ok": status == EXIT_OK, "competing_browser_mcps": conflicts,
+                          "warnings": [competing_warning(n, s) for n, s in conflicts.items()]}, ensure_ascii=False),
+              file=json_out)
     return status

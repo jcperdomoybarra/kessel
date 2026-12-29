@@ -200,6 +200,39 @@ Example with flags: `kessel serve-mcp --risk-mode enforce --idle-timeout 300`.
 
 ---
 
-## 9. Windows Readiness (v2 Preview)
+## 9. Avoid Competing Browser MCP Servers
+
+Give the model **one** browser/desktop tool. When Kessel sits next to another browser MCP, the model may pick the wrong one for a given step, and the two fight over browser state: different tabs, different profiles, a page one tool navigated away from under the other. Typical offenders: OpenCode's `browse`, `playwright`, `puppeteer`, `browser-use`, `chrome-devtools`, `browserbase`, `stagehand`, `cua-driver`.
+
+`kessel setup` detects these (by server name, or by a Playwright/Puppeteer/DevTools-style command or package) in every harness it inspects. It prints a warning and keeps going; with `--json` it reports them under `competing_browser_mcps`. It never edits servers it did not add.
+
+**OpenCode `browse` vs `kessel`.** In `~/.config/opencode/opencode.json`, disable the competitor and keep Kessel:
+
+```json
+{
+  "mcp": {
+    "browse": { "enabled": false },
+    "kessel": { "type": "local", "command": ["kessel", "serve-mcp"], "enabled": true }
+  }
+}
+```
+
+Remove the `browse` entry entirely if you do not need it. Other harnesses: delete the entry (`claude mcp remove <name>`, the `[mcp_servers.<name>]` table in Codex, the `mcpServers.<name>` key elsewhere). Kessel already drives a real Brave through CDP (`kessel cdp on --launch`), so a second browser server adds nothing.
+
+---
+
+## 10. Voice & Low-Latency Recommendations
+
+Voice control (Superwhisper → agent → desktop) is dominated by model round-trips, so every extra turn is felt.
+
+- **Call MCP tools directly; do not wrap them in the shell.** A `kessel_run` call is one turn. `bash` → `kessel ...` adds a tool hop, quoting problems and a cold Python start per call.
+- **Keep the tool surface lean.** `kessel setup` wires `kessel_run`, `kessel_windows`, `kessel_media` and `kessel_doctor`; do not add the full 13-tool surface for voice.
+- **Avoid `effort: high` with `bash` on DeepSeek.** In practice that combination makes the model deliberate at length and then reach for `bash` wrappers instead of the MCP tool, which costs seconds per command. Use a low or default effort, keep `kessel` as the only desktop tool, and put multi-step intents into one `kessel_run(steps=[...])`.
+- **Prefer fast, tool-calling-reliable models for voice** (a Sonnet/Haiku-class or equivalent fast model) and keep the heavy reasoning models for planning, not for "open the browser and play music".
+- **One harness session, warm.** Re-using a running OpenCode/Claude Code session avoids the startup cost on every utterance.
+
+---
+
+## 11. Windows Readiness (v2 Preview)
 
 Windows is not supported yet. The planned `windows_uia` driver (v2) plugs into the same core. Because `kessel serve-mcp` and the portable `SKILL.md` do not depend on Hermes, Kessel will then run on Windows PCs directly from Antigravity, Claude Code, Codex CLI, OpenCode or Claude Desktop. The only change in the harness config is pointing `command` at `python` or `py` (for example `py -m kessel.cli.main serve-mcp`).

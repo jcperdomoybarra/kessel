@@ -134,6 +134,11 @@ def build_parser() -> argparse.ArgumentParser:
     from kessel.cli.setup_cmd import add_arguments as add_setup_arguments
 
     add_setup_arguments(s)
+
+    s = sub.add_parser("uninstall", parents=[common], help="remove Kessel from any install method (--purge: zero-trace)")
+    from kessel.cli.uninstall_cmd import add_arguments as add_uninstall_arguments
+
+    add_uninstall_arguments(s)
     return p
 
 
@@ -481,6 +486,10 @@ def main(argv: list[str] | None = None, *, engine: KesselEngine | None = None) -
             from kessel.cli.setup_cmd import run_setup
 
             return run_setup(args)
+        if args.command == "uninstall":
+            from kessel.cli.uninstall_cmd import run_uninstall
+
+            return run_uninstall(args)
         if args.command == "serve-stdio":
             from kessel.cli.stdio_server import serve
 

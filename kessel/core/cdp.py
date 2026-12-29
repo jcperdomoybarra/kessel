@@ -355,22 +355,40 @@ def launch_cdp_browser(
     return {**result, "spawned": True, "pid": proc.pid}
 
 
+def _argv_has_profile(raw: bytes, needle: bytes, profile_bytes: bytes) -> bool:
+    tokens = [t for t in raw.split(b"\0") if t]
+    if len(tokens) > 1:  # standard NUL-separated argv
+        if needle in tokens:
+            return True
+        return any(t == b"--user-data-dir" and nxt == profile_bytes for t, nxt in zip(tokens, tokens[1:]))
+    if len(tokens) == 1:  # Chromium rewrites its cmdline as one space-joined string
+        line, start = tokens[0], 0
+        while (i := line.find(needle, start)) != -1:
+            end = i + len(needle)
+            if (i == 0 or line[i - 1 : i] == b" ") and (end == len(line) or line[end : end + 1] == b" "):
+                return True
+            start = i + 1
+    return False
+
+
 def isolated_browser_pids(profile: str | Path, proc_root: str | Path = "/proc") -> list[int]:
     """PIDs whose argv holds exactly ``--user-data-dir=<profile>``: only Kessel's isolated browser matches."""
-    needle = f"--user-data-dir={profile}".encode()
+    profile_bytes = str(profile).encode()
+    needle = b"--user-data-dir=" + profile_bytes
+    self_pid = os.getpid()
     pids: list[int] = []
     try:
         entries = list(Path(proc_root).iterdir())
     except OSError:
         return pids
     for entry in entries:
-        if not entry.name.isdigit():
+        if not entry.name.isdigit() or int(entry.name) == self_pid:
             continue
         try:
-            argv = (entry / "cmdline").read_bytes().split(b"\0")
+            raw = (entry / "cmdline").read_bytes()
         except OSError:
             continue
-        if needle in argv:
+        if _argv_has_profile(raw, needle, profile_bytes):
             pids.append(int(entry.name))
     return sorted(pids)
 
@@ -735,12 +753,20 @@ function valueOf(el){
   if(ty==='checkbox'||ty==='radio')return el.checked?'true':'false';return String(el.value).slice(0,500);}
  if(t==='textarea'||t==='select')return String(el.value).slice(0,500);
  if(el.isContentEditable)return String(el.textContent||'').slice(0,500);return '';}
+function visibleLabelToggle(el,r){
+ /* CSS-only toggles (Vector 2022, Tailwind, Bootstrap): opacity:0 checkbox/radio laid over a visible label */
+ if(el.tagName!=='INPUT'||(el.type!=='checkbox'&&el.type!=='radio')||r.width<12||r.height<12||!el.labels)return false;
+ for(var j=0;j<el.labels.length;j++){
+  var l=el.labels[j],lr=l.getBoundingClientRect(),ls=window.getComputedStyle(l);
+  if(ls.display!=='none'&&ls.visibility!=='hidden'&&parseFloat(ls.opacity)>0&&lr.width>0&&lr.height>0)return true;}
+ return false;}
 var nodes=document.querySelectorAll(SEL);
 for(var i=0;i<nodes.length;i++){
  var el=nodes[i],r=el.getBoundingClientRect();
  if(r.width<=0||r.height<=0)continue;
  var cs=window.getComputedStyle(el);
- if(cs.visibility==='hidden'||cs.display==='none'||parseFloat(cs.opacity)===0)continue;
+ if(cs.visibility==='hidden'||cs.display==='none')continue;
+ if(parseFloat(cs.opacity)===0&&!visibleLabelToggle(el,r))continue;
  if(seenOnly&&!(r.bottom>0&&r.right>0&&r.top<vh&&r.left<vw))continue;
  if(out.length>=maxElements){truncated=true;break;}
  var id=el.getAttribute('data-kessel-id');
@@ -851,7 +877,7 @@ class CdpClient:
             out["error"] = error
         if (cfg.enabled or probe_when_disabled) and not error:
             try:
-                out["tabs"] = len(self._targets(cfg))
+                out["tabs"] = len(self._targets(cfg, timeout=max(self.probe_timeout, 0.5)))
                 out["reachable"] = True
             except CdpError:
                 pass
@@ -859,10 +885,17 @@ class CdpClient:
 
     # -- targets ----------------------------------------------------------
 
-    def _on_screen(self, cfg: CdpConfig) -> bool:
+    def _http_timeout(self, timeout: float | None) -> float:
+        # A closed loopback port refuses instantly, so a realistic timeout only matters
+        # for a busy browser, whose /json endpoints can exceed the short probe timeout.
+        if timeout is not None:
+            return timeout
+        return max(self.probe_timeout, min(self.command_timeout, 1.5))
+
+    def _on_screen(self, cfg: CdpConfig, *, timeout: float | None = None) -> bool:
         if self.screen_pids is None:
             return True
-        info = _http_get_json(validate_loopback_host(cfg.host), cfg.port, "/json/version", self.probe_timeout)
+        info = _http_get_json(validate_loopback_host(cfg.host), cfg.port, "/json/version", self._http_timeout(timeout))
         ws_url = str(info.get("webSocketDebuggerUrl") or "") if isinstance(info, dict) else ""
         if not ws_url:
             return False
@@ -885,10 +918,10 @@ class CdpClient:
         except (CdpError, OSError):
             return True
 
-    def _targets(self, cfg: CdpConfig) -> list[dict[str, Any]]:
-        if not self._on_screen(cfg):
+    def _targets(self, cfg: CdpConfig, *, timeout: float | None = None) -> list[dict[str, Any]]:
+        if not self._on_screen(cfg, timeout=timeout):
             raise CdpError("The CDP browser is open on another screen.")
-        raw = _http_get_json(validate_loopback_host(cfg.host), cfg.port, "/json/list", self.probe_timeout)
+        raw = _http_get_json(validate_loopback_host(cfg.host), cfg.port, "/json/list", self._http_timeout(timeout))
         if not isinstance(raw, list):
             raise CdpError("Unexpected /json/list payload.")
         out = []
@@ -972,7 +1005,16 @@ class CdpClient:
             return None
         try:
             cfg = self._cfg()
-            target = self.match_target(window, self._targets(cfg))
+            targets = self._targets(cfg)
+            target = self.match_target(window, targets)
+            if (
+                target is None
+                and len(targets) == 1
+                and window.pid
+                and window.pid in isolated_browser_pids(cfg.profile_dir)
+            ):
+                # The compositor title can lag a fresh navigation; one tab in our own isolated browser is unambiguous.
+                target = targets[0]
             if target is None:
                 return None
             ws_url = self._ws_url(target, cfg)

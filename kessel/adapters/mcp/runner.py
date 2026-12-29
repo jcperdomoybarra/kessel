@@ -72,6 +72,30 @@ GAP_CELL = 8
 BIG_CONTROL_SHARE = 0.10  # a control this large explains its area only if the read carries its content
 GAP_REGIONS = 3  # blank areas looked past before giving up
 WAIT_OCR_EVERY_S = 1.0  # wait_text: how soon, and how often at most, a miss is checked by OCR
+# An in-window "unsaved changes" prompt (Qt Quick, Electron, GTK sheets) is no separate window: its buttons are read.
+CLOSE_PROMPT_ROLES = ("dialog", "alert", "alertdialog", "alert dialog", "message dialog")
+CLOSE_PROMPT_DESTRUCTIVE = frozenset({
+    "save", "discard", "don't save", "do not save", "close without saving", "quit", "guardar", "descartar",
+    "no guardar", "cerrar sin guardar"})
+CLOSE_PROMPT_SAFE = frozenset({"cancel", "keep editing", "cancelar", "seguir editando", "exit", "salir"})
+
+
+def _close_prompt_buttons(elements: list[Element]) -> list[str]:
+    """Labels of an in-window close confirmation (a save/discard/quit action plus another), else ``[]``."""
+    known = CLOSE_PROMPT_DESTRUCTIVE | CLOSE_PROMPT_SAFE
+    has_dialog = any(e.role.lower() in CLOSE_PROMPT_ROLES for e in elements)
+    found: dict[str, str] = {}
+    for e in elements:
+        if not (has_dialog or "button" in e.role.lower()):
+            continue
+        key = re.sub(r"[_&…]|\.{3}", "", (e.label or "").replace("’", "'")).strip().lower()
+        if key in known:
+            found.setdefault(key, e.label.strip())
+    if len(found) >= 2 and found.keys() & CLOSE_PROMPT_DESTRUCTIVE:
+        return list(found.values())
+    return []
+
+
 _REQ = object()
 _NUM = (int, float)
 _WIN = (str, int)
@@ -1479,6 +1503,17 @@ class MtpRunner:
                     raise StepError("close_dialog_open", (
                         f"{win.app} ({win.id}) asked '{dlg.title or '(untitled)'}' ({dlg.id}) before closing; "
                         "now bound to it: answer it with click_text (Save/Discard is guarded by RiskGuard)."))
+                try:
+                    snap = self.engine.inspect(win.id, fallback_visual=False)
+                    labels = _close_prompt_buttons(snap.elements)
+                except Exception:
+                    labels = []
+                if labels:
+                    self._bind(win)
+                    self.ctx.last_snapshot = snap
+                    raise StepError("close_dialog_open", (
+                        f"{win.app} ({win.id}) asks in its own window before closing: {', '.join(labels)}. "
+                        "Answer it with click_text (Save/Discard is guarded by RiskGuard)."))
                 raise StepError("window_still_open", f"{win.app} ({win.id}) did not close within {a['wait_s']}s.")
             self._sleep(0.1)
         if self.ctx.window_id == win.id:
