@@ -553,3 +553,44 @@ class OmarchyInstaller(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HermesSchemaCache(unittest.TestCase):
+    def _env(self):
+        e = Env(self)
+        cache = e.home / ".hermes" / "cache" / "mcp_schema_cache.json"
+        cache.parent.mkdir(parents=True)
+        cache.write_text("{}")
+        (e.home / ".hermes" / "config.yaml").write_text("model: x\n")
+        return e, cache
+
+    def test_wiring_hermes_deletes_stale_cache(self):
+        e, cache = self._env()
+        self.assertEqual(e.run(harness=["hermes"]), 0)
+        self.assertFalse(cache.exists())
+        self.assertFalse(any("mcp_schema_cache" in p for p in e.tree()))  # no .kessel.bak litter
+        self.assertIn("stale MCP schema cache", e.out.getvalue())
+
+    def test_uninstall_hermes_deletes_stale_cache(self):
+        e, cache = self._env()
+        e.run(harness=["hermes"])
+        cache.write_text("{}")
+        self.assertEqual(e.run(harness=["hermes"], uninstall=True), 0)
+        self.assertFalse(cache.exists())
+
+    def test_dry_run_reports_but_keeps_cache(self):
+        e, cache = self._env()
+        e.run(harness=["hermes"], dry_run=True)
+        self.assertTrue(cache.exists())
+        self.assertIn("[dry-run] hermes: remove the stale MCP schema cache", e.out.getvalue())
+
+    def test_missing_cache_is_a_clean_noop(self):
+        e, cache = self._env()
+        cache.unlink()
+        self.assertEqual(e.run(harness=["hermes"]), 0)
+        self.assertNotIn("schema cache", e.out.getvalue())
+
+    def test_other_harnesses_leave_hermes_cache_alone(self):
+        e, cache = self._env()
+        e.run(harness=["codex"])
+        self.assertTrue(cache.exists())

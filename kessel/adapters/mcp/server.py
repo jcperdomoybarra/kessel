@@ -111,10 +111,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
            "or open_url (web); no kessel_windows/kessel_doctor first. Close what you opened with "
            "{'op':'close'} (closes the pinned window, or window=<id/app>; a Save/Discard prompt is returned "
            "for you to answer); never pkill. "
-           "return_image defaults to 'on_failure' (0 PNG tokens on success, auto-attaches PNG if a step fails): "
-           "OMIT return_image on turn 1 and routine steps. read_screen already returns structured controls + "
-           "local OCR text with coordinates; NEVER pass return_image='always' unless a prior text read lacked "
-           "visual info (colors, layout, 3D preview)."),
+           "PNGs are attached automatically ONLY when a step fails (0 image tokens on success); read_screen "
+           "already returns structured controls + local OCR text with coordinates. To inspect non-text visuals "
+           "(colors, layout, 3D preview) add {'op': 'read_screen', 'include_image': true}."),
           {"steps": {"type": "array",
                      "description": ("Ordered list of flat step objects. Examples: "
                                      "{'op':'launch','app':'orca-slicer','args':['/path/a.stl'],'wait_ready':true}, "
@@ -167,12 +166,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                    "confirmed": {"type": "boolean"},
                                    "delivery_mode": {"type": "string", "enum": ["background", "foreground"]},
                                    "include_image": {"type": "boolean",
-                                                     "description": "Attach PNG for this read_screen only (default false). Leave false unless text/OCR is insufficient."},
+                                                     "description": "Attach a PNG for this read_screen only (default false). Set true ONLY to inspect non-text visuals (colors, layout, 3D preview) that text/OCR cannot show: {'op': 'read_screen', 'include_image': true}."},
                                },
                                "required": ["op"]}},
            "window": _WINDOW,
-           "return_image": {"type": "string", "enum": list(RETURN_IMAGE_MODES), "default": "on_failure",
-                            "description": "OMIT on normal calls (default 'on_failure': 0 PNG tokens on success, auto-attaches PNG on failure). Never set 'always' on turn 1; use 'always' ONLY if a prior read_screen text/OCR output lacked visual info (colors, layout, 3D view)."},
            "stop_on_error": {"type": "boolean", "default": True,
                              "description": "Stop at the first failed step/assertion (default true)."},
            "maximize_temporarily": {"type": "boolean", "default": False,
@@ -257,6 +254,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
            "player": {"type": "string", "description": "Player name substring."}}),
 ]
 _SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOL_DEFINITIONS}
+# Legacy, deliberately unadvertised: callers that still pass kessel_run's return_image keep working (the
+# schema shown to models omits it so they never reach for 'always' on routine calls).
+_SCHEMAS["kessel_run"] = {**_SCHEMAS["kessel_run"], "properties": {
+    **_SCHEMAS["kessel_run"]["properties"],
+    "return_image": {"type": "string", "enum": list(RETURN_IMAGE_MODES), "default": "on_failure"}}}
 
 
 class RpcError(Exception):
@@ -519,7 +521,7 @@ class McpServer:
         try:
             report = self._runner.run(
                 args["steps"],
-                return_image=args["return_image"],
+                return_image=args.get("return_image", "on_failure"),
                 stop_on_error=args["stop_on_error"],
                 window=args.get("window"),
                 maximize_temporarily=bool(args.get("maximize_temporarily", False)),

@@ -88,6 +88,7 @@ class Change:
     note: str
     mode: int = 0o644
     prune_dir: bool = False  # delete: remove the parent directory afterwards if it is empty
+    backup: bool = True  # keep a ``.kessel.bak`` of an existing file (not for regenerable caches)
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +129,7 @@ def apply_change(change: Change) -> Path | None:
     """Apply one change, backing up an existing file first. Returns the backup path, if any."""
     real = Path(os.path.realpath(change.path))
     backup = None
-    if real.is_file():
+    if real.is_file() and change.backup:
         backup = backup_path(real)
         shutil.copy2(real, backup)
     if change.new is None:
@@ -353,8 +354,18 @@ def plan_mcp(h: Harness, *, uninstall: bool) -> list[Change]:
     return [Change(path, new.encode("utf-8"), f"{verb} the Kessel MCP entry", mode=mode)]
 
 
+def plan_stale_cache(h: Harness) -> list[Change]:
+    """Hermes caches each MCP server's tool schemas; drop it so a changed Kessel schema is re-read."""
+    if h.name != "hermes":
+        return []
+    cache = h.root / "cache" / "mcp_schema_cache.json"
+    if not cache.is_file():
+        return []
+    return [Change(cache, None, "remove the stale MCP schema cache", backup=False)]
+
+
 def plan_harness(h: Harness, skill: bytes, *, uninstall: bool) -> list[Change]:
-    return plan_mcp(h, uninstall=uninstall) + plan_skill(h, skill, uninstall=uninstall)
+    return plan_mcp(h, uninstall=uninstall) + plan_skill(h, skill, uninstall=uninstall) + plan_stale_cache(h)
 
 
 # ---------------------------------------------------------------------------

@@ -373,6 +373,14 @@ class TestMcpLaunchAndEnvHydration(unittest.TestCase):
         self.assertEqual(bad["error"]["code"], -32602)
         engram.close()
 
+    def test_kessel_run_does_not_advertise_return_image_but_still_accepts_it(self):
+        from kessel.adapters.mcp.server import TOOL_DEFINITIONS, _validate
+        tool = next(t for t in TOOL_DEFINITIONS if t["name"] == "kessel_run")
+        self.assertNotIn("return_image", tool["inputSchema"]["properties"])
+        self.assertIn("include_image", tool["description"])
+        self.assertEqual(_validate("kessel_run", {"steps": [], "return_image": "always"})["return_image"], "always")
+        self.assertEqual(_validate("kessel_run", {"steps": []}).get("return_image", "on_failure"), "on_failure")
+
     def test_kessel_run_schema_and_forwarding_of_maximize_temporarily(self):
         server = McpServer(KesselEngine(OpaqueMockDriver()), sleep_fn=lambda _: None)
         from kessel.adapters.mcp.server import TOOL_DEFINITIONS

@@ -8,9 +8,9 @@
 ![Wayland + X11](https://img.shields.io/badge/display-Wayland%20%7C%20X11-orange)
 ![Version 1.0.1](https://img.shields.io/badge/version-1.0.1-informational)
 
-Kessel reads the accessibility tree (AT-SPI2), the browser (CDP) and local OCR before it looks at a screenshot. It hands your agent stable, token-bound elements and runs whole batches of steps locally. It is built for **Omarchy (Hyprland / Wayland)** and for **XFCE / Hermes Bot Screen**, and it has no mandatory Python dependencies.
+Kessel is an MCP server that lets **any MCP agent on Linux** (Claude Code, OpenCode, Codex, Antigravity, Hermes) drive real desktop apps and browsers. It reads the accessibility tree, the browser (CDP) and local OCR before it ever looks at a screenshot, and runs whole batches of steps locally.
 
-**Talk to your desktop:** Superwhisper (built into Omarchy) turns your voice into a prompt, a terminal agent (`Claude Code` / `OpenCode`) plans it, Kessel does it, and a passive Wayland overlay shows each click as it happens. Nothing stays resident: **`0 MB` idle RAM**, no daemons, almost no screenshots.
+Nothing stays resident: **`0 MB` idle RAM**, no daemons, no mandatory Python dependencies. Built for **Omarchy (Hyprland / Wayland)** and **XFCE / Hermes Bot Screen**.
 
 ```bash
 git clone --branch v1.0.1 --depth 1 https://github.com/jcperdomoybarra/kessel.git ~/.local/share/kessel/src && python3 ~/.local/share/kessel/src/install.py
@@ -20,63 +20,101 @@ git clone --branch v1.0.1 --depth 1 https://github.com/jcperdomoybarra/kessel.gi
 
 ## Why Kessel
 
+Structured perception first, pixels last, and nothing left running. One `kessel_run` call replaces a long screenshot loop.
+
 | | |
 |---|---|
-| **0 daemons, 0 MB idle RAM** | It runs on demand. The MCP server (`kessel serve-mcp`) and the CLI start when called and leave nothing running in the background. |
-| **Native Wayland input** | On Hyprland/Omarchy it uses `wlr_virtual_pointer` and a virtual keyboard that follows your real XKB layout. X11 and XFCE use `libX11`/`libXtst` through `ctypes`, so `xdotool` is not needed. |
-| **`kessel_run`: MTP batch + local OCR + Engram** | One MCP call runs 1–20 steps locally: launch, open_url, click_text, type, keys, wait_settled, wait_text and more. It uses local OCR, visual settle sensors and Engram UI memory, and it stops early on failure. The agent only falls back to pixels when the structured path fails. |
-| **Isolated-profile CDP bridge** | It automates a real Chromium/Brave through a loopback-only debugging port and a dedicated profile. Your personal browser profile is never touched. |
-| **Passive `layer-shell` overlay** | A Wayland overlay shows what Kessel is doing. It does not take input or focus. |
-| **Omarchy and XFCE bar widgets** | Each has a one-command installer (see Quick Start). |
-| **Safety (`RiskGuard`)** | High-risk actions (send, post, delete, buy, pay…) and destructive dialogs need explicit confirmation. |
-| **MCP stdio server** | It works with Antigravity, Claude Code, OpenCode, Codex and Hermes. |
-| **Tested** | 1,231 unit tests, plus 25/25 Omarchy parity checks. |
+| **`0 MB` idle RAM** | No daemons. `kessel serve-mcp` starts on demand and exits with the agent. |
+| **Batch execution** | `kessel_run` runs 1–20 steps locally (launch, click_text, type, wait_settled…) and stops at the first failure. |
+| **Local OCR for opaque apps** | Electron, CAD, slicers and 3D apps get read through Tesseract/RapidOCR, with a per-batch frame cache so identical frames are never OCR'd twice. |
+| **Isolated CDP** | Real Chromium/Brave over a loopback port and a dedicated profile; your personal profile is never touched. |
+| **MPRIS media control** | Play/pause/next over D-Bus in ~20 ms, no screenshot, no focus steal. |
+| **`RiskGuard`** | Send, post, delete, buy and destructive dialogs need explicit confirmation. |
+| **Native Wayland input** | `wlr_virtual_pointer` + a virtual keyboard following your XKB layout; `libX11`/`libXtst` on X11. No `xdotool`, no `ydotoold`. |
+
+<details>
+<summary>More: overlay, bar widgets, tests</summary>
+
+- **Passive `layer-shell` overlay:** shows each click as it happens; takes no input or focus.
+- **Omarchy and XFCE bar widgets:** one-command installers (see Quick Start).
+- **Tested:** 1,300+ unit tests, plus 25/25 Omarchy parity checks.
+- **Talk to your desktop:** Superwhisper (built into Omarchy) turns voice into a prompt, a terminal agent plans it, Kessel does it.
+
+</details>
 
 ## How Kessel compares
 
-| | Kessel | Screenshot-loop / CUA agents |
+Modern agents (including Hermes Agent) already ship capable computer-use tools, often with background input and set-of-marks captures, so this is not "screenshots vs no screenshots". Kessel's niche is narrower and concrete: **a standalone MCP server that gives any Linux MCP agent the same desktop toolkit.**
+
+| | Kessel | Built-in computer-use tools (e.g. Hermes `cua-driver`) |
 |---|---|---|
-| **Perception** | AT-SPI2, isolated CDP, MPRIS, local OCR & Engram; screenshots only on fallback | Full-screen PNG sent to the model on every step |
-| **Execution** | 1–20 local steps per `kessel_run` call with `wait_settled` & early stop | One action → screenshot → LLM round-trip per step |
-| **Idle footprint** | 0 daemons, `0 MB` idle RAM | Resident background daemon / server |
-| **Wayland / Hyprland input** | Native `wlr_virtual_pointer` + virtual keyboard (real XKB layout, no `ydotoold`) | Typically X11-first or requires `ydotoold` / elevated input daemons |
-| **Browser automation** | Real Chromium/Brave via isolated loopback CDP (personal profile untouched) | Pixel clicking on the live browser, or headless-only |
-| **Media control** | Direct D-Bus MPRIS (~20 ms, 0 screenshots, no focus steal) | Switch window, screenshot, click controls |
-| **Safety** | Built-in `RiskGuard` blocks destructive actions & dialogs until confirmed | Prompt-only guardrails |
+| **Works with** | Any MCP agent on Linux: Claude Code, OpenCode, Codex, Antigravity, Hermes | Tied to one agent/harness |
+| **Steps per call** | 1–20 batched, verified locally | Typically one action per tool call |
+| **Idle footprint** | `0 MB`, nothing resident | Depends on the tool |
+| **Opaque apps** | Local OCR + `click_text` + settle sensors | Screenshot/vision-driven |
+| **Browser** | Isolated-profile CDP on a real Chromium/Brave | Pixel or accessibility driven |
+| **Media** | MPRIS over D-Bus | Window + clicks |
+| **Safety** | Built-in `RiskGuard` | Mostly prompt-level |
 
-### Benchmark on Omarchy / Hyprland
+<details>
+<summary>Where Kessel is not the better choice</summary>
 
-Same ThinkPad running Omarchy (Hyprland / Wayland), same agent harness (`Hermes CLI --oneshot`), same model (`deepseek-v4.1-flash` via `opencode-go`), 3 real desktop tasks with target apps pre-opened outside the timer. `terminal` was disabled in both passes to prevent CLI shortcuts (`-t kessel` vs `-t computer_use` using `cua-driver 0.82.1`), with a hard `120 s` cap per task, a single round and zero retries. The table reports relative reductions rather than raw harness seconds, because `hermes --oneshot` includes cold boot and deferred-tool discovery overhead (`tool_describe`); direct MCP sessions (e.g. OpenCode / Claude Code) avoid that overhead.
+- On our benchmark, Hermes's native tool was **faster on OrcaSlicer** (16.8 s vs 20.6 s).
+- The **cost** advantage is modest (~20%), much smaller than the token gap.
+- Linux only. KDE and GNOME drivers are unit-tested but not live-verified.
 
-| Task | Outcome (Kessel vs CUA) | Screenshots (PNGs) | Total tokens | Tool calls | Wall-clock time |
-|---|---|---|---|---|---|
-| T1 — Native calculator (omacalc: 42 × 7) | PASS vs FAIL (timeout) | `-100%` (`0` vs `11`) | `-93%` | `-67%` | `-83%` |
-| T2 — Real browser (Brave Wikipedia search) | PASS vs FAIL (timeout) | `-88%` (`1` vs `8`) | `-67%` | `-40%` | `-83%` |
-| T3 — Opaque 3D app (OrcaSlicer) + MPRIS pause | PASS vs FAIL (timeout) | `-92%` (`1` vs `12`) | `-91%` | `-47%` | `-79%` |
-| **Total (3 tasks)** | **`3/3` vs `0/3`** | **`≥ -94%` (`2` vs `31`)** | **`≥ -88%` (`8×` fewer)** | **`≥ -53%`** | **`≥ -82%`** |
+</details>
 
-- **Why `cua-driver 0.82.1` timed out on Hyprland:** in all three passes it returned `foreground_unavailable (unsupported_operation): production Hyprland input plugin is unavailable`, looping on screenshots until the `120 s` cap (so all reductions above are conservative lower bounds) and leaving 6 embedded `cua-driver` processes (`~404 MB` RSS) resident after exit, versus `0` extra idle processes (`0 MB` idle RAM) for Kessel.
-- **Broader E2E verification:** also verified 7/7 live on Omarchy (OpenCode + `deepseek-v4.1-flash`) across isolated-profile Brave CDP, native GTK with Unicode and PNG clipboard preservation, Qt, Electron, opaque 3D OrcaSlicer via local OCR + `wait_settled`, D-Bus MPRIS, and `RiskGuard` destructive-dialog blocks.
+## Benchmark: Kessel vs Hermes Agent
+
+Same ThinkPad on Omarchy, cold start, Sonnet, **18/18 runs PASS** on both sides. Kessel used **46% fewer tokens** and **2.8× fewer tool calls**; wall-clock was roughly a wash, and the cost gap was modest (~20%).
+
+Hermes Agent v1.1.2 with native `computer_use` (`cua-driver 0.82.1`) vs Kessel. Means of 2 runs per cell:
+
+| Task | Kessel | Hermes native |
+|---|---|---|
+| Calculator | `8.5 s · 14.6k tok · 2.0 calls` | `10.8 s · 23.8k tok · 8.0 calls` |
+| Wikipedia (no CDP) | `16.8 s · 30.6k tok · 3.0 calls` | `21.9 s · 51.5k tok · 6.5 calls` |
+| Wikipedia (**Kessel + CDP**) | `12.5 s · 34.8k tok · 3.0 calls` | (same Hermes run: `21.9 s`) |
+| OrcaSlicer | `20.6 s · 39.0k tok · 3.0 calls` | `16.8 s · 83.7k tok · 5.5 calls` |
+| Multi-window focus | `10.2 s · 17.9k tok · 2.5 calls` | `13.2 s · 31.5k tok · 9.0 calls` |
+| **Overall average** | **`14.1 s · 25.5k tok · 2.6 calls`** | `15.7 s · 47.6k tok · 7.2 calls` |
+
+- **Fastest on web:** Kessel + CDP at `12.5 s` vs `21.9 s`.
+- **Hermes was faster on OrcaSlicer:** `16.8 s` vs `20.6 s`, in both rounds.
+- **Cost:** `$0.0356` vs `$0.0443` per run (~20% cheaper); on web, Kessel + CDP cost slightly more than native.
+
+<details>
+<summary>Methodology and honest caveats</summary>
+
+- **Setup:** `claude-sonnet-5-6`, `--ignore-rules`, no skills, managed dir per run, fresh empty `engram.db` per Kessel run, Kessel at `765da1a`. 4 tasks × 2 rounds (web also has a CDP variant), orders counter-balanced. A first batch was discarded because workspace dispatch silently failed on Hyprland 0.57; every number here is from the clean rerun, with no leftover windows or processes.
+- **n = 2 per cell.** There is no statistical power: per-task differences of a few seconds are noise. Token and call counts are more stable than wall-clock.
+- **PASS** means the final answer contained the expected string (`294`, `Alan Turing`, `17m48s`). Two end screenshots were checked by eye; not all 18 videos were reviewed.
+- **Correctness is saturated** on these easy tasks, so it does not separate the two sides.
+- **`tool_describe` turn:** every Kessel run spends one extra call fetching the schema through Hermes' deferred-tool mechanism. That is Hermes' behavior, not Kessel's, but it is inside the measurement. Direct MCP sessions avoid it.
+- **Stale Hermes schema cache:** the Kessel runs passed `return_image="always"` on 17 of 17 `kessel_run` calls (1.6 PNGs/run vs native's 2.2, a lower bound) because Hermes served a cached MCP schema from before `765da1a` (`~/.hermes/cache/mcp_schema_cache.json`). Since then `return_image` was removed from the advertised schema, and `kessel setup` clears Hermes' `mcp_schema_cache.json`.
+- **Driver binary:** Hermes resolves its bundled `cua-driver 0.82.1` (`~/.hermes/tools/cua-driver-0.82.1-linux-x64`), not any older `cua-driver` binary on `PATH`.
+- **Costs:** Kessel's schema fetch and cache writes eat part of the token saving.
+- **Native errors:** on OrcaSlicer, native hit `background_unavailable` on `click_xy` and a key press, and once briefly stole foreground. Kessel's one tool error recovered in the next call.
+- **Wall-clock** includes process startup, MCP server startup and model latency; a cold prompt cache hits whichever side ran first. `png_count` for native is a lower bound.
+
+</details>
 
 ## Quick Start
 
-**1. Install (Omarchy)**
+Install, wire your agents, check the environment.
 
 ```bash
 git clone --branch v1.0.1 --depth 1 https://github.com/jcperdomoybarra/kessel.git ~/.local/share/kessel/src && python3 ~/.local/share/kessel/src/install.py
+kessel setup --dry-run   # preview what would be wired; touches nothing
+kessel setup             # wire every detected harness
+kessel doctor            # check the environment
 ```
 
-Pinned `v1.0.1`, no `curl | bash`, no AUR, no `npm`. `install.py` is pure stdlib and prints every command before it runs. On a terminal it launches an **interactive wizard**:
-
-1. **Mode**: `Auto (recommended)` builds the venv, links `kessel` into `~/.local/bin`, installs missing official Arch packages with `omarchy pkg add`, wires your harnesses (with `.kessel.bak` backups) and runs `kessel doctor`. `Manual` shows the exact command before each step (venv, pip install, each symlink, each missing package one by one, each harness, the bar widget) and asks `[Y/n]`.
-2. **OCR languages**: your `$LANG` language plus `eng`, and any extra ISO-639-2 codes you type (`fra, deu`).
-3. **Harness picker**: detects Claude Code, OpenCode, Codex, Antigravity and Hermes and highlights the Omarchy default agent. Press Enter for the default, or type `all`, numbers like `1,2`, or `none`.
-4. **Omarchy bar widget + Wayland overlay** (optional, Omarchy only).
-
-It then prints a summary and asks `Proceed? [Y/n]`. Ctrl+C aborts with zero changes.
+Pinned tag, no `curl | bash`, no AUR, no `npm`. `install.py` is pure stdlib and prints every command before running it. On a terminal it opens an interactive wizard (Auto or Manual mode, OCR languages, harness picker, optional bar widget); Ctrl+C aborts with zero changes.
 
 <details>
-<summary>Prefer manual step-by-step installation?</summary>
+<summary>Manual step-by-step installation</summary>
 
 ```bash
 uv venv --system-site-packages --python /usr/bin/python3 ~/.local/share/kessel/venv
@@ -86,28 +124,23 @@ kessel setup --dry-run
 kessel setup
 ```
 
+- `uv` and `python-gobject` already ship with Omarchy. Optional OCR packages (`python-pillow`, `python-numpy`, `tesseract`, `tesseract-data-<lang>`) are detected by `kessel setup`, which offers `omarchy pkg add`.
+- `@v1.0.1` pins an immutable tag. `--system-site-packages` lets the venv see system `python-gobject` (AT-SPI2); `uv tool install` cannot do that. On other distros, `pipx install --system-site-packages git+https://github.com/jcperdomoybarra/kessel@v1.0.1` works too.
+- OCR languages: `tesseract-data-eng` is always the base. `kessel setup` reads `$LANG` and accepts a repeatable `--ocr-lang <iso3>` (`kessel setup --ocr-lang spa --ocr-lang deu`).
+
 </details>
 
-`uv` and `python-gobject` already ship with Omarchy, so there is nothing to install first. The optional OCR/vision packages (`python-pillow`, `python-numpy`, `tesseract`, `tesseract-data-<lang>`) are detected by `kessel setup` (step 2), which offers to install them with `omarchy pkg add`. To add them up front: `omarchy pkg add python-pillow python-numpy tesseract tesseract-data-eng`.
+<details>
+<summary>What <code>kessel setup</code> does</summary>
 
-No AUR, no `npm`, no `curl | bash`: system packages come from the official Arch repositories through `omarchy pkg add`.
+It is pure standard library. It detects Claude Code, OpenCode, Codex CLI, Antigravity and Hermes (or only those you name with a repeatable `--harness <name>`), adds `kessel serve-mcp` to each MCP config and installs `SKILL.md` in its skills directory. Other settings are kept, every edited file is backed up (`<file>.kessel.bak`) and written atomically, and `kessel setup --uninstall` removes only what it added. For Hermes it also clears the stale `~/.hermes/cache/mcp_schema_cache.json` so schema changes are picked up (previewed under `--dry-run`).
 
-- `@v1.0.1` pins an immutable tag, as the Omarchy Security Baseline asks, so you install exactly the code you reviewed.
-- `--system-site-packages` with `/usr/bin/python3` lets the venv see the system `python-gobject` (AT-SPI2 needs it). `uv tool install` cannot do this, which is why the venv is created by hand. On other distros, `pipx install --system-site-packages git+https://github.com/jcperdomoybarra/kessel@v1.0.1` works too.
-- OCR languages: `tesseract-data-eng` is always the base. For another language add its package, for example `omarchy pkg add tesseract-data-spa`, or let `kessel setup` do it: it reads `$LANG` (`es_*` → `tesseract-data-spa`, `fr_*` → `tesseract-data-fra`, `de_*` → `tesseract-data-deu`…) and accepts a repeatable `--ocr-lang <iso3>` (`kessel setup --ocr-lang spa --ocr-lang deu`).
+On Omarchy it checks the OCR packages with `omarchy-pkg-missing` and never installs silently: it asks `[y/N]` on a terminal, or you pass `--install-deps`.
 
-**2. Wire your harnesses with `kessel setup`**
+</details>
 
-```bash
-kessel setup --dry-run     # print exactly what would change; touches nothing
-kessel setup               # wire every detected harness
-```
-
-`kessel setup` is pure Python standard library. It detects Claude Code, OpenCode, Codex CLI, Antigravity and Hermes (or only the ones you name with a repeatable `--harness <name>`), adds `kessel serve-mcp` to each MCP config and installs Kessel's `SKILL.md` in its skills directory. Your other settings and servers are kept, every file it edits is backed up first (`<file>.kessel.bak`) and written atomically, and `kessel setup --uninstall` removes only what it added (also with `--dry-run`).
-
-On Omarchy it also checks the packages above with `omarchy-pkg-missing`. It never installs anything silently: it asks `[y/N]` on a terminal, or you pass `--install-deps`. Nothing is installed in `--dry-run`.
-
-**3. Add the bar widget and overlay**
+<details>
+<summary>Bar widget, overlay and manual MCP setup</summary>
 
 Omarchy (Hyprland / Wayland):
 
@@ -117,88 +150,82 @@ kessel-omarchy-install              # same as: python -m kessel.adapters.omarchy
 
 Then add **Kessel CDP** to the bar from the Omarchy settings. Use `--dry-run` to preview and `--uninstall` to remove it.
 
-XFCE panel (needs `xfce4-genmon-plugin`; it is a dry run until you pass `--apply`):
+XFCE panel (needs `xfce4-genmon-plugin`; a dry run until you pass `--apply`):
 
 ```bash
 python -m kessel.adapters.xfce.install --apply
 ```
 
-**Manual MCP setup (if you skip `kessel setup`)**
-
-The server command is `kessel serve-mcp`. For Claude Code:
+Without `kessel setup`, the server command is `kessel serve-mcp`. For Claude Code:
 
 ```bash
 claude mcp add --transport stdio kessel -- kessel serve-mcp
 ```
 
-Antigravity, OpenCode, Codex and Hermes take the same command in their MCP config. See [docs/HARNESSES.md](docs/HARNESSES.md) for each one.
+Antigravity, OpenCode, Codex and Hermes take the same command; see [docs/HARNESSES.md](docs/HARNESSES.md).
 
-The tools are `kessel_run`, `kessel_doctor`, `kessel_windows`, `kessel_launch`, `kessel_focus`, `kessel_move`, `kessel_inspect`, `kessel_capture`, `kessel_press`, `kessel_fill`, `kessel_keys`, `kessel_type`, `kessel_click_xy`, `kessel_scroll` and `kessel_media`. Agents should start with `kessel_run`.
+Tools: `kessel_run`, `kessel_doctor`, `kessel_windows`, `kessel_launch`, `kessel_focus`, `kessel_move`, `kessel_inspect`, `kessel_capture`, `kessel_press`, `kessel_fill`, `kessel_keys`, `kessel_type`, `kessel_click_xy`, `kessel_scroll`, `kessel_media`. Agents should start with `kessel_run`.
 
-**4. Check the environment**
+</details>
 
-```bash
-kessel doctor
-```
-
-## Installer options & auxiliary commands
-
-`install.py` flags work from any terminal. With `--yes`, `--dry-run`, `--uninstall`, `--purge` or no terminal (CI, pipes) it never prompts.
-
-| Flag | What it does |
-|---|---|
-| *(none, on a terminal)* | Interactive wizard (Auto/Manual, OCR languages, harness picker, optional bar widget). |
-| `--yes`, `-y` | Auto mode without prompts. Respects `--harness`, `--ocr-lang`, `--no-deps` and the plugin flags. Without `--harness`, wires every detected harness. |
-| `--manual` | Show each command and ask `[Y/n]` before running it. |
-| `--dry-run` | Print every planned action; change nothing. |
-| `--harness NAME` | Wire only this harness (repeatable: `claude`, `opencode`, `codex`, `antigravity`, `hermes`). Skips the harness prompt. |
-| `--ocr-lang ISO3` | Extra `tesseract-data-<ISO3>` package (repeatable). `$LANG` and `eng` are automatic. |
-| `--no-deps` | Do not install OS packages. |
-| `--with-omarchy-plugin` / `--no-omarchy-plugin` | Install or skip the Omarchy bar widget + overlay (default: ask on a terminal, skip otherwise). |
-| `--uninstall` | **Uninstall (Lite):** `kessel setup --uninstall`, remove the bar widget if installed, then the symlinks and the venv. Keeps your data and backups. |
-| `--purge` | **Purge (zero-trace):** everything `--uninstall` does, plus config, data, overlay socket and Kessel's backups (see below). Implies `--uninstall`. |
-| `--venv-dir`, `--bin-dir`, `--data-dir`, `--config-dir` | Override the locations (for testing). `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `XDG_RUNTIME_DIR` are respected. |
-
-```bash
-python3 ~/.local/share/kessel/src/install.py --yes --harness opencode --ocr-lang fra --with-omarchy-plugin
-python3 ~/.local/share/kessel/src/install.py --dry-run
-kessel uninstall            # works for any install method; see "Uninstall" below
-```
+## CLI and installer options
 
 | Command | Purpose |
 |---|---|
 | `kessel doctor` | Check the install and report anything missing. |
-| `kessel setup [--dry-run] [--harness NAME] [--install-deps] [--uninstall]` | Wire (or unwire) `kessel serve-mcp` and the skill in your harnesses. |
-| `kessel uninstall [--purge] [--yes] [--dry-run]` | Remove Kessel (Lite) or everything (`--purge`), from any install method. |
+| `kessel setup [--dry-run] [--harness NAME] [--install-deps] [--uninstall]` | Wire (or unwire) `kessel serve-mcp` and the skill. |
+| `kessel uninstall [--purge] [--yes] [--dry-run]` | Remove Kessel (Lite) or everything (`--purge`). |
 | `kessel cdp on\|off\|status` | Toggle Chrome DevTools Protocol for browsers. |
-| `kessel-omarchy-install [--dry-run] [--uninstall]` | Install or remove the Omarchy bar widget and passive Wayland overlay. |
+| `kessel-omarchy-install [--dry-run] [--uninstall]` | Install or remove the Omarchy bar widget and overlay. |
 
-## Uninstall (Lite vs Purge)
+<details>
+<summary>All <code>install.py</code> flags</summary>
 
-Use `kessel uninstall`. It works however you installed Kessel (the installer, an editable clone such as `~/Projects/kessel`, a wheel) and does not need `install.py` on disk. Both modes accept `--dry-run` (print every planned removal, change nothing) and `--yes` (skip the confirmation; required without a terminal). `install.py --uninstall` / `--purge` do the same and also accept `--manual`; the installer keeps a copy at `~/.local/share/kessel/install.py` as a fallback.
+With `--yes`, `--dry-run`, `--uninstall`, `--purge` or no terminal (CI, pipes) it never prompts.
 
-**Uninstall (Lite)** keeps your data:
+| Flag | What it does |
+|---|---|
+| *(none, on a terminal)* | Interactive wizard. |
+| `--yes`, `-y` | Auto mode without prompts. Respects `--harness`, `--ocr-lang`, `--no-deps` and the plugin flags. |
+| `--manual` | Show each command and ask `[Y/n]` before running it. |
+| `--dry-run` | Print every planned action; change nothing. |
+| `--harness NAME` | Wire only this harness (repeatable: `claude`, `opencode`, `codex`, `antigravity`, `hermes`). |
+| `--ocr-lang ISO3` | Extra `tesseract-data-<ISO3>` package (repeatable). |
+| `--no-deps` | Do not install OS packages. |
+| `--with-omarchy-plugin` / `--no-omarchy-plugin` | Install or skip the bar widget + overlay. |
+| `--uninstall` | Lite uninstall (keeps your data and backups). |
+| `--purge` | Zero-trace uninstall; implies `--uninstall`. |
+| `--venv-dir`, `--bin-dir`, `--data-dir`, `--config-dir` | Override locations (testing). `XDG_*` variables are respected. |
 
 ```bash
-kessel uninstall
+python3 ~/.local/share/kessel/src/install.py --yes --harness opencode --ocr-lang fra --with-omarchy-plugin
+python3 ~/.local/share/kessel/src/install.py --dry-run
 ```
 
-- Removes: the Omarchy bar widget (if installed), Kessel's entries and skill in your harnesses (`kessel setup --uninstall`), the symlinks `~/.local/bin/kessel` and `~/.local/bin/kessel-omarchy-install`, and the venv `~/.local/share/kessel/venv`.
-- Keeps: `~/.config/kessel`, `~/.local/share/kessel/engram.db`, `~/.local/share/kessel/brave-cdp-profile`, `~/.local/share/kessel/src` and every `*.kessel.bak` backup.
+</details>
 
-**Purge (zero-trace)** leaves nothing of Kessel behind:
+## Uninstall
+
+`kessel uninstall` works for any install method. **Lite** keeps your data; **`--purge`** leaves nothing behind. Both accept `--dry-run` and `--yes`.
 
 ```bash
-kessel uninstall --purge
+kessel uninstall            # Lite
+kessel uninstall --purge    # zero-trace
 ```
 
-- A git clone is only deleted if it lives inside `~/.local/share/kessel`; a clone elsewhere (`~/Projects/kessel`) is yours to remove.
-- Removes everything Lite removes, plus (in this order, data dir last so it works even when run from `~/.local/share/kessel/src`):
-  - `$XDG_RUNTIME_DIR/kessel-overlay.sock`
-  - the `<file>.kessel.bak*` backups next to the five harness configs Kessel edits (`~/.claude.json`, `~/.config/opencode/opencode.json`, `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`, `~/.hermes/config.yaml`). Your own configs are never touched.
-  - `~/.config/kessel` (`$XDG_CONFIG_HOME/kessel`)
-  - `~/.local/share/kessel` (`$XDG_DATA_HOME/kessel`: `engram.db`, `brave-cdp-profile`, `venv`, `src`)
-- Never removes OS packages. To also drop the optional OCR packages (only if nothing else uses them): `omarchy pkg drop tesseract tesseract-data-eng` (plus any extra `tesseract-data-<lang>` you added).
+<details>
+<summary>Exactly what Lite and Purge touch</summary>
+
+`install.py --uninstall` / `--purge` do the same and also accept `--manual`; a copy lives at `~/.local/share/kessel/install.py` as a fallback.
+
+**Lite** removes the bar widget, Kessel's harness entries and skill (`kessel setup --uninstall`), the symlinks `~/.local/bin/kessel` and `~/.local/bin/kessel-omarchy-install`, and the venv. It keeps `~/.config/kessel`, `engram.db`, `brave-cdp-profile`, `~/.local/share/kessel/src` and every `*.kessel.bak`.
+
+**Purge** removes all of that plus, in order (data dir last): `$XDG_RUNTIME_DIR/kessel-overlay.sock`; the `<file>.kessel.bak*` backups beside the five harness configs (`~/.claude.json`, `~/.config/opencode/opencode.json`, `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`, `~/.hermes/config.yaml`; your own configs are never touched); `~/.config/kessel`; and `~/.local/share/kessel`.
+
+- A git clone is deleted only if it lives inside `~/.local/share/kessel`; one elsewhere (`~/Projects/kessel`) is yours to remove.
+- OS packages are never removed. To drop the OCR packages: `omarchy pkg drop tesseract tesseract-data-eng` (plus any extra `tesseract-data-<lang>`).
+
+</details>
 
 ## 20-second demo: voice to desktop
 

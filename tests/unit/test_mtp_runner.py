@@ -1228,38 +1228,30 @@ class WaitAndClearTest(unittest.TestCase):
         make_runner(driver).run([{"op": "focus", "window": T3_ID}, {"op": "type", "text": "x"}])
         self.assertEqual(driver.ops("keys"), [])
 
+    def _repaint_on_capture(self, driver, n, screen):
+        """The window changes on its n-th capture: polls of an unchanged frame are cached, so count frames."""
+        real = driver.capture_visual
+
+        def capture(*a, **kw):
+            if driver.captures + 1 == n:
+                driver.screen = screen
+            return real(*a, **kw)
+
+        driver.capture_visual = capture
+
     def test_wait_text_contains_polls_until_visible(self):
         driver = OpaqueAppDriver(screen="splash")
-        perception = FakePerception()
-        real_ocr = perception.ocr_png
-        polls = []
-
-        def ocr(png):
-            polls.append(1)
-            if len(polls) == 3:
-                driver.screen = "home"
-            return real_ocr(png)
-
-        perception.ocr_png = ocr
-        runner = self._runner(driver, perception=perception)
+        self._repaint_on_capture(driver, 3, "home")
+        runner = self._runner(driver, perception=FakePerception())
         out = runner.run([{"op": "focus", "window": T3_ID},
                           {"op": "wait_text", "contains": "new chat", "mode": "ocr"}])
         self.assertTrue(out["ok"], out)
-        self.assertGreaterEqual(len(polls), 3)
+        self.assertGreaterEqual(driver.captures, 3)
 
     def test_wait_text_until_gone(self):
         driver = OpaqueAppDriver(screen="home")
-        perception = FakePerception()
-        real_ocr, n = perception.ocr_png, []
-
-        def ocr(png):
-            n.append(1)
-            if len(n) == 2:
-                driver.screen = "blank"
-            return real_ocr(png)
-
-        perception.ocr_png = ocr
-        out = self._runner(driver, perception=perception).run(
+        self._repaint_on_capture(driver, 3, "blank")
+        out = self._runner(driver, perception=FakePerception()).run(
             [{"op": "focus", "window": T3_ID}, {"op": "wait_text", "until_gone": "New chat", "mode": "ocr"}])
         self.assertTrue(out["ok"], out)
 

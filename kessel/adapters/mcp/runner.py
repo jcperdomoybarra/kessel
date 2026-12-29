@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import itertools
 import os
 import re
@@ -536,6 +537,9 @@ class _OcrAhead:
 # -- batch state -------------------------------------------------------------------
 
 
+OCR_SUMMARY_LINES = 40  # OCR lines echoed by a wait_text that matched via OCR
+
+
 @dataclass
 class RunContext:
     """Per-batch state: the pinned window (by id, immune to title changes) and the last screen read."""
@@ -552,6 +556,7 @@ class RunContext:
     ocr_partial: bool = False  # they cover only the area without controls: not enough to click by
     ocr_fresh: bool = False  # OCR of the whole window was part of the last read
     last_png_bytes: bytes | None = None
+    ocr_cache: dict[tuple[bytes, str | None], tuple[list[Any], str | None]] = field(default_factory=dict)  # frame hash -> OCR
     before_png: bytes | None = None  # the screen right before the last input, what wait_settled compares with
     before_window: str | None = None
     settle_next: bool = False  # the current input step is followed by a wait_settled
@@ -1027,8 +1032,13 @@ class MtpRunner:
         fn = _hook(self.perception, "ocr_png", "ocr")
         if fn is None:
             return None
-        res = fn(png, engine=engine) if engine is not None else fn(png)
-        raw = list((res[0] if isinstance(res, tuple) else res) or [])
+        key = (hashlib.blake2b(png, digest_size=16).digest(), engine)
+        if key in self.ctx.ocr_cache:  # identical pixels: never OCR them twice in one batch
+            raw = list(self.ctx.ocr_cache[key][0])
+        else:
+            res = fn(png, engine=engine) if engine is not None else fn(png)
+            raw = list((res[0] if isinstance(res, tuple) else res) or [])
+            self.ctx.ocr_cache[key] = (list(raw), res[1] if isinstance(res, tuple) and len(res) > 1 else None)
         pairs = [(line, n) for line in raw if (n := normalize_ocr_line(line))]
         self.ctx.last_ocr_raw = [line for line, _ in pairs]
         return [n for _, n in pairs]
@@ -2155,8 +2165,9 @@ class MtpRunner:
                     elif absent:
                         unsure = " (controls only: the window could not be read by OCR)"
             if found and (not gone or absent):
-                return " and ".join(p for p in (f"found '{a['contains']}'" if want else "",
+                done = " and ".join(p for p in (f"found '{a['contains']}'" if want else "",
                                                 f"'{a['until_gone']}' gone{unsure}" if gone else "") if p)
+                return done + self._ocr_summary(want)
             if self._clock() >= deadline:
                 break
             self._sleep(pause)
@@ -2165,6 +2176,16 @@ class MtpRunner:
                                            f"'{a['until_gone']}' to disappear" if gone else "") if p)
         raise StepError("wait_text_timeout", f"Timed out after {a['timeout_s']:g}s waiting for {pending}; "
                                              "see screen_text.")
+
+    def _ocr_summary(self, want: str) -> str:
+        """The OCR text that settled a wait (same style as read_screen), so no second read is needed."""
+        lines = self.ctx.last_ocr_lines
+        if not (self.ctx.ocr_fresh and lines) or (want and not any(want in normalize_text(ln["text"]) for ln in lines)):
+            return ""
+        shown = lines[:OCR_SUMMARY_LINES]
+        body = [f"- {ln['text']} @ ({ln['cx']:g},{ln['cy']:g})" for ln in shown]
+        more = [f"- ... {len(lines) - len(shown)} more (read_screen)"] if len(lines) > len(shown) else []
+        return "\nocr_lines (%d):\n%s" % (len(lines), "\n".join(body + more))
 
     def _op_wait_window(self, a: dict[str, Any]) -> str:
         app, title = (a["app"] or "").strip(), (a["title"] or "").strip()
