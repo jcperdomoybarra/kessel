@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 420" width="920" height="420" role="img" aria-label="Kessel vs Built-in computer-use benchmark and architecture">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 420" width="920" height="420" role="img" aria-label="Kessel live performance breakdown and architecture">
   <defs>
     <style>
       .bg { fill: #0d1117; }
@@ -7,10 +7,9 @@
       .sub { fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
       .label { fill: #c9d1d9; font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
       .val-k { fill: #7ee787; font: 700 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
-      .val-b { fill: #8b949e; font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .val-t { fill: #c9d1d9; font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
       .kessel { fill: #2ea043; }
-      .builtin { fill: #484f58; }
-      .pill { fill: #1f6feb; }
+      .llm { fill: #30363d; }
       .step { fill: #21262d; stroke: #388bfd; stroke-width: 1.2; }
       .step-ok { fill: #132a1e; stroke: #2ea043; stroke-width: 1.2; }
       .step-txt { fill: #f0f6fc; font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
@@ -26,69 +25,71 @@
 
   <rect class="bg" width="920" height="420" rx="12"/>
 
-  <!-- LEFT PANEL: BENCHMARK BARS -->
+  <!-- LEFT PANEL: LIVE KESSEL EXECUTION VS LLM TIME -->
   <rect class="card" x="16" y="16" width="560" height="388" rx="10"/>
-  <text class="title" x="36" y="46">Kessel vs Built-in Computer-Use (Wall-Clock, lower is better)</text>
-  <text class="sub" x="36" y="66">Claude Sonnet 5.6 · 4 real tasks × 2 counter-balanced rounds · 16/16 PASS · Omarchy / Hyprland</text>
+  <text class="title" x="36" y="46">Kessel Live Performance (Kessel Execution vs LLM Time)</text>
+  <text class="sub" x="36" y="66">Claude Sonnet 5.6 · 4 real desktop &amp; web tasks · 4/4 PASS · Omarchy / Hyprland</text>
 
   <!-- Legend -->
   <rect class="kessel" x="36" y="80" width="12" height="12" rx="2"/>
-  <text class="sub" x="54" y="90">Kessel (MCP + AT-SPI2 / CDP / Local OCR)</text>
-  <rect class="builtin" x="310" y="80" width="12" height="12" rx="2"/>
-  <text class="sub" x="328" y="90">Built-in computer-use tool</text>
+  <text class="sub" x="54" y="90">Kessel execution (AT-SPI2 / CDP / Local OCR)</text>
+  <rect class="llm" x="330" y="80" width="12" height="12" rx="2"/>
+  <text class="sub" x="348" y="90">LLM inference &amp; planning</text>
 
-  <!-- Gridlines (x=190 to x=510 => 320px = 90s => 3.555 px/s) -->
+  <!-- Gridlines (x=190 to x=510 => 320px = 80s => 4.0 px/s) -->
   <line class="grid" x1="190" y1="104" x2="190" y2="372"/>
-  <line class="grid" x1="297" y1="104" x2="297" y2="372"/>
-  <line class="grid" x1="403" y1="104" x2="403" y2="372"/>
+  <line class="grid" x1="270" y1="104" x2="270" y2="372"/>
+  <line class="grid" x1="350" y1="104" x2="350" y2="372"/>
+  <line class="grid" x1="430" y1="104" x2="430" y2="372"/>
   <line class="grid" x1="510" y1="104" x2="510" y2="372"/>
   <text class="axis" x="186" y="390">0s</text>
-  <text class="axis" x="288" y="390">30s</text>
-  <text class="axis" x="394" y="390">60s</text>
-  <text class="axis" x="501" y="390">90s</text>
+  <text class="axis" x="261" y="390">20s</text>
+  <text class="axis" x="341" y="390">40s</text>
+  <text class="axis" x="421" y="390">60s</text>
+  <text class="axis" x="501" y="390">80s</text>
 
-  <!-- Row 1: Calculator (24.7s vs 21.4s) -->
+  <!-- Row 1: Calculator (4.6s Kessel / 17.8s total) -->
   <text class="label" x="36" y="130">Calculator</text>
-  <text class="sub" x="36" y="145">42 × 7 (−47% cost)</text>
-  <rect class="kessel" x="190" y="114" width="88" height="14" rx="3"/>
-  <text class="val-k" x="284" y="125">24.7s</text>
-  <rect class="builtin" x="190" y="132" width="76" height="14" rx="3"/>
-  <text class="val-b" x="272" y="143">21.4s</text>
+  <text class="sub" x="36" y="145">42 × 7 · 4 calls · 65k tok</text>
+  <rect class="kessel" x="190" y="118" width="18" height="22" rx="3"/>
+  <rect class="llm" x="208" y="118" width="53" height="22" rx="3"/>
+  <text class="val-k" x="268" y="133">4.6s</text>
+  <text class="val-t" x="304" y="133">/ 17.8s</text>
 
-  <!-- Row 2: Multi-window (57.5s vs 73.9s) -->
-  <text class="label" x="36" y="185">Multi-window</text>
-  <text class="sub" x="36" y="200">−47% calls · −50% tok</text>
-  <rect class="kessel" x="190" y="169" width="204" height="14" rx="3"/>
-  <text class="val-k" x="400" y="180">57.5s</text>
-  <rect class="builtin" x="190" y="187" width="263" height="14" rx="3"/>
-  <text class="val-b" x="459" y="198">73.9s</text>
+  <!-- Row 2: 3 Webs -> omawrite (14.8s Kessel / 49.4s total) -->
+  <text class="label" x="36" y="185">3 Webs → Editor</text>
+  <text class="sub" x="36" y="200">CDP + text · 11 calls</text>
+  <rect class="kessel" x="190" y="173" width="59" height="22" rx="3"/>
+  <rect class="llm" x="249" y="173" width="139" height="22" rx="3"/>
+  <text class="val-k" x="395" y="188">14.8s</text>
+  <text class="val-t" x="438" y="188">/ 49.4s</text>
 
-  <!-- Row 3: Web -> Desktop (60.1s vs 78.8s) -->
-  <text class="label" x="36" y="240">3 Webs → Editor</text>
-  <text class="sub" x="36" y="255">CDP (best: 30.4s)</text>
-  <rect class="kessel" x="190" y="224" width="214" height="14" rx="3"/>
-  <text class="val-k" x="410" y="235">60.1s</text>
-  <rect class="builtin" x="190" y="242" width="280" height="14" rx="3"/>
-  <text class="val-b" x="476" y="253">78.8s</text>
+  <!-- Row 3: Multi-window (25.2s Kessel / 63.7s total) -->
+  <text class="label" x="36" y="240">Multi-window</text>
+  <text class="sub" x="36" y="255">omacalc + omawrite</text>
+  <rect class="kessel" x="190" y="228" width="101" height="22" rx="3"/>
+  <rect class="llm" x="291" y="228" width="154" height="22" rx="3"/>
+  <text class="val-k" x="452" y="243">25.2s</text>
+  <text class="val-t" x="495" y="243">/ 63.7s</text>
 
-  <!-- Row 4: OrcaSlicer 3D (76.6s vs 77.6s) -->
+  <!-- Row 4: OrcaSlicer 3D (35.9s Kessel / 66.2s total) -->
   <text class="label" x="36" y="295">OrcaSlicer 3D</text>
-  <text class="sub" x="36" y="310">3DBenchy + slice</text>
-  <rect class="kessel" x="190" y="279" width="272" height="14" rx="3"/>
-  <text class="val-k" x="468" y="290">76.6s</text>
-  <rect class="builtin" x="190" y="297" width="276" height="14" rx="3"/>
-  <text class="val-b" x="472" y="308">77.6s</text>
+  <text class="sub" x="36" y="310">3DBenchy + slice · 9 calls</text>
+  <rect class="kessel" x="190" y="283" width="144" height="22" rx="3"/>
+  <rect class="llm" x="334" y="283" width="121" height="22" rx="3"/>
+  <text class="val-k" x="462" y="298">35.9s</text>
+  <text class="val-t" x="505" y="298">/ 66.2s</text>
 
   <!-- Divider -->
   <line x1="36" y1="325" x2="556" y2="325" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
 
-  <!-- Row 5: Overall average (54.7s vs 62.9s) -->
+  <!-- Row 5: Overall mean (20.1s Kessel / 49.3s total) -->
   <text class="label" x="36" y="349">Overall Mean</text>
-  <text class="sub" x="36" y="364">8 runs each (−13%)</text>
-  <rect class="kessel" x="190" y="335" width="194" height="15" rx="3"/>
-  <text class="val-k" x="390" y="347">54.7s</text>
-  <rect class="builtin" x="190" y="354" width="224" height="15" rx="3"/>
-  <text class="val-b" x="420" y="366">62.9s</text>
+  <text class="sub" x="36" y="364">8.8 calls · 221k tok</text>
+  <rect class="kessel" x="190" y="338" width="80" height="24" rx="3"/>
+  <rect class="llm" x="270" y="338" width="117" height="24" rx="3"/>
+  <text class="val-k" x="394" y="354">20.1s</text>
+  <text class="val-t" x="437" y="354">/ 49.3s</text>
 
   <!-- RIGHT PANEL: HOW KESSEL WORKS -->
   <rect class="card" x="592" y="16" width="312" height="388" rx="10"/>

@@ -64,19 +64,19 @@ Modern agents already ship capable built-in computer-use tools. Kessel's niche i
 | **Media** | MPRIS over D-Bus | Window + clicks |
 | **Safety** | Built-in `RiskGuard` (actions, dialogs & password prompts) | Mostly prompt-level |
 
-## Benchmark
+## Performance
 
-![Kessel vs Built-in computer-use benchmark and architecture](docs/assets/benchmark.svg)
+![Kessel live performance breakdown and architecture](docs/assets/benchmark.svg)
 
-Measured on the same ThinkPad (Omarchy / Hyprland) with **Claude Sonnet 5.6**, 4 real desktop & web tasks × 2 counter-balanced rounds (**16/16 PASS**):
+Measured live on Omarchy / Hyprland with **Claude Sonnet 5.6** driving Kessel MCP directly (zero terminal/shell shortcuts, **4/4 PASS**):
 
-| Task | Kessel | Built-in computer-use |
-|---|---|---|
-| Calculator (`42 × 7`) | `24.7 s · 6.5 calls · 193k tok · $0.047` | `21.4 s · 5.5 calls · 175k tok · $0.088` |
-| Multi-window (`omacalc` + `omawrite`) | **`57.5 s · 9.5 calls · 281k tok · $0.107`** | `73.9 s · 18.0 calls · 568k tok · $0.178` |
-| 3 Webs → Wikipedia → `omawrite` (CDP) | **`60.1 s · 9.0 calls · 348k tok · $0.171`** *(best: 30.4 s)* | `78.8 s · 10.5 calls · 331k tok · $0.140` |
-| OrcaSlicer 3D (`3DBenchy` + slice) | **`76.6 s · 15.5 calls · 591k tok · $0.233`** | `77.6 s · 13.5 calls · 416k tok · $0.191` |
-| **Overall mean (8 runs each)** | **`54.7 s · 10.1 calls · 353k tok · $0.140`** | `62.9 s · 11.9 calls · 372k tok · $0.149` |
+| Task | Kessel execution | Total wall-clock (incl. LLM) | Tool calls | Tokens |
+|---|---:|---:|---:|---:|
+| Calculator (`42 × 7`) | `4.6 s` | `17.8 s` | `4` | `64.8k` |
+| 3 Webs → Wikipedia → `omawrite` (CDP) | `14.8 s` | `49.4 s` | `11` | `268.9k` |
+| Multi-window (`omacalc` + `omawrite`) | `25.2 s` | `63.7 s` | `11` | `295.4k` |
+| OrcaSlicer 3D (`3DBenchy` + slice) | `35.9 s` | `66.2 s` | `9` | `255.4k` |
+| **Overall mean** | **`20.1 s`** | **`49.3 s`** | **`8.8`** | **`221.1k`** |
 
 ## Quick Start
 
