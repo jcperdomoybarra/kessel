@@ -1,24 +1,24 @@
 # Kessel
 
-**Desktop and browser automation for LLM agents on Linux. Structured first, pixels last, and no daemon.**
+**Give your coding agent real hands on Omarchy (Hyprland) and XFCE. Computer use for any MCP harness, structured first, pixels last, zero daemon.**
 
 ![Status: Work in Progress](https://img.shields.io/badge/status-work%20in%20progress-yellow)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
-![Linux](https://img.shields.io/badge/platform-Linux-lightgrey)
-![Wayland + X11](https://img.shields.io/badge/display-Wayland%20%7C%20X11-orange)
-![Version 1.0.1](https://img.shields.io/badge/version-1.0.1-informational)
+![Tested: Omarchy & XFCE](https://img.shields.io/badge/tested-Omarchy%20%28Hyprland%29%20%7C%20XFCE%20%28X11%29-orange)
+[![GitHub Sponsors](https://img.shields.io/badge/Sponsor-GitHub-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/jcperdomoybarra)
+[![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/jcperdomoybarra)
 
 <!-- TODO: drop 15-20s English hero demo GIF here once recorded:
 ![Kessel 20-second demo](docs/assets/demo.gif)
 -->
 
 > [!NOTE]
-> **Work in Progress:** Kessel is under active development. Live-tested and supported today on **Hyprland (Omarchy)** and **XFCE / X11 (Linux Mint)**. Other desktops and operating systems are in the backlog.
+> **Work in Progress:** Kessel is under active development. Live-tested and supported today on **Omarchy (Hyprland)** and **Linux Mint (XFCE / X11)**. Other desktops and operating systems are in the backlog.
 
-Kessel is a standalone MCP server that lets **any Linux MCP agent** (Claude Code, OpenCode, Codex, Antigravity, Hermes) drive real desktop apps and browsers. It reads the accessibility tree (AT-SPI2), the browser (CDP DOM + page text) and local OCR before ever sending a screenshot, and executes whole batches of steps locally.
+Kessel is a standalone **computer-use MCP server** (desktop and browser automation) for **Claude Code, OpenCode, Codex, Antigravity, and Hermes**. Instead of burning turns in a blind screenshot loop, it reads the accessibility tree (AT-SPI2), the browser DOM and page text (isolated CDP), and local OCR, runs whole multi-step batches locally, and exits when done (**`0 MB` idle RAM**, no daemon).
 
-Nothing stays resident: **`0 MB` idle RAM**, no daemons, no mandatory Python dependencies.
+Pair it with **Superwhisper** on Omarchy for real voice-to-desktop control: speak the task, your agent plans it, Kessel drives the apps. Looking for an open, harness-agnostic alternative to Skydive on Omarchy? *Working on it.*
 
 ```bash
 git clone --depth 1 https://github.com/jcperdomoybarra/kessel.git ~/.local/share/kessel/src && python3 ~/.local/share/kessel/src/install.py
@@ -28,36 +28,36 @@ git clone --depth 1 https://github.com/jcperdomoybarra/kessel.git ~/.local/share
 
 ## Why Kessel
 
-Structured perception first, pixels last, and nothing left running. One `kessel_run` call replaces a long screenshot loop.
+One `kessel_run` call replaces a slow screenshot loop, and nothing stays resident when your agent is idle.
 
 | | |
 |---|---|
 | **`0 MB` idle RAM** | No daemons. `kessel serve-mcp` starts on demand with your agent and exits with it. |
-| **Batch execution** | `kessel_run` executes 1–20 steps locally (`launch`, `maximize`, `click_text`, `fill`, `wait_text`, `wait_settled`…) and stops on the first failure. |
-| **Fast web via isolated CDP** | Drives real Chromium/Brave over a loopback port with a dedicated profile — reads controls and page paragraphs in milliseconds, never touching your personal profile. |
+| **Batch execution** | `kessel_run` executes 1 to 20 steps locally (`launch`, `maximize`, `click_text`, `fill`, `wait_text`, `wait_settled`…) and stops on the first failure. |
+| **Fast web via isolated CDP** | Drives real Chromium/Brave over a loopback port with a dedicated profile: reads controls and page paragraphs in milliseconds, never touching your personal profile. |
 | **Local OCR for opaque apps** | 3D slicers, CAD, Electron and canvas apps are read with Tesseract/RapidOCR, speculative settle OCR and per-batch frame caching. |
 | **MPRIS media control** | Play/pause/next over D-Bus in ~20 ms, no screenshot, no focus steal. |
 | **`RiskGuard`** | Blocks destructive actions (send, post, delete, buy, overwrite, password prompts) unless explicitly confirmed. |
 | **Native Wayland & X11 input** | `wlr_virtual_pointer` + virtual keyboard following your XKB layout on Wayland; `libX11`/`libXtst` on X11. No `xdotool`, no `ydotoold`. |
 
 <details>
-<summary>More: overlay, bar widgets, tests</summary>
+<summary>More: overlay, bar widgets, tests, voice</summary>
 
 - **Passive `layer-shell` overlay:** highlights each click in real time without taking input or focus.
 - **Omarchy and XFCE bar widgets:** toggle CDP and monitor status directly from your panel.
-- **Tested:** 1,500+ unit tests plus live Hyprland/Omarchy smoke checks.
-- **Voice to desktop:** pair with Superwhisper on Omarchy — speak an instruction, your agent plans it, Kessel runs it.
+- **Tested:** 1,500+ unit tests plus live Omarchy/Hyprland smoke checks.
+- **Voice to desktop:** pair with Superwhisper on Omarchy: speak an instruction, your agent plans it, Kessel runs it.
 
 </details>
 
 ## How Kessel compares
 
-Modern agents already ship capable built-in computer-use tools. Kessel's niche is concrete: **one standalone MCP server that gives any Linux MCP agent the same fast, structured desktop toolkit.**
+Modern agents already ship capable built-in computer-use tools. Kessel's niche is concrete: **one standalone MCP server that gives any agent harness on Omarchy or XFCE the same fast, structured desktop toolkit.**
 
 | | Kessel | Built-in computer-use tools |
 |---|---|---|
-| **Works with** | Any MCP agent on Linux: Claude Code, OpenCode, Codex, Antigravity, Hermes | Tied to one agent/harness |
-| **Steps per call** | 1–20 batched, verified locally | Typically one action per tool call |
+| **Works with** | Any MCP harness on Omarchy or XFCE: Claude Code, OpenCode, Codex, Antigravity, Hermes | Tied to one agent/harness |
+| **Steps per call** | 1 to 20 batched, verified locally | Typically one action per tool call |
 | **Idle footprint** | `0 MB`, nothing resident | Depends on the tool |
 | **Browser** | Isolated-profile CDP (DOM controls + page text in ~20 ms) | Pixel or accessibility driven |
 | **Opaque apps** | Local OCR + `click_text` + speculative settle sensors | Screenshot/vision-driven |
@@ -176,6 +176,9 @@ python -m unittest discover -s tests/unit
 
 [MIT](LICENSE)
 
----
+## Support
 
-<sub>If Kessel saves you time: [GitHub Sponsors](https://github.com/sponsors/jcperdomoybarra) · [Ko-fi](https://ko-fi.com/jcperdomoybarra)</sub>
+If Kessel saves you time:
+
+[![GitHub Sponsors](https://img.shields.io/badge/Sponsor-GitHub-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/jcperdomoybarra)
+[![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/jcperdomoybarra)
