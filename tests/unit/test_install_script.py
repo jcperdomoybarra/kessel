@@ -3,6 +3,7 @@ import builtins
 import contextlib
 import importlib.util
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -88,7 +89,10 @@ class InstallScriptTest(unittest.TestCase):
         self.assertEqual(calls[1], ["uv", "pip", "install", "--python", py, str(ROOT)])
         self.assertEqual(calls[2:], [[self.kessel, "setup"], [self.kessel, "doctor"]])
         for name in ("kessel", "kessel-omarchy-install"):
-            self.assertEqual((self.bin / name).readlink(), self.venv / "bin" / name)
+            got = str((self.bin / name).readlink())
+            want = str(self.venv / "bin" / name)
+            self.assertEqual(os.path.normcase(got.removeprefix("\\\\?\\").removeprefix("//?/")),
+                             os.path.normcase(want))
 
     def test_yes_on_tty_does_not_prompt(self):
         rc, calls, _, prompts = self.run_main("--yes", tty=True)

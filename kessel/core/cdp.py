@@ -14,22 +14,25 @@ import difflib
 import hashlib
 import http.client
 import json
+import ntpath
 import os
 import re
 import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from .types import ActionResult, Element, Rect, Snapshot, Window
+from .winpath import windows_cmd_unsafe_char, windows_is_direct_exe
 
 ENV_CONFIG = "KESSEL_CDP_CONFIG"
 ENV_PINNED = "KESSEL_PINNED_DISPLAY"  # set when this process may only touch the screen it names
@@ -57,7 +60,22 @@ _BROWSER_BINARIES = {
     "brave": ("brave", "brave-browser", "brave-origin"),
     "chromium": ("chromium", "chromium-browser"),
     "chrome": ("google-chrome", "google-chrome-stable", "chrome"),
+    "edge": ("msedge", "msedge.exe", "microsoft-edge", "microsoft-edge-stable"),
+    "vivaldi": ("vivaldi", "vivaldi-stable", "vivaldi.exe"),
 }
+_WINDOWS_BROWSER_RELPATHS = {
+    "brave": (("BraveSoftware", "Brave-Browser", "Application", "brave.exe"),),
+    "chrome": (("Google", "Chrome", "Application", "chrome.exe"),),
+    "chromium": (
+        ("Chromium", "Application", "chrome.exe"),
+        ("Chromium", "Application", "chromium.exe"),
+    ),
+    "edge": (("Microsoft", "Edge", "Application", "msedge.exe"),),
+    "vivaldi": (("Vivaldi", "Application", "vivaldi.exe"),),
+}
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+_CREATE_NO_WINDOW = 0x08000000
 
 
 class CdpError(Exception):
@@ -73,17 +91,92 @@ class CdpSecurityError(CdpError):
 # ---------------------------------------------------------------------------
 
 
-def _default_profile_dir() -> str:
-    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
-    return str(Path(base) / "kessel" / "brave-cdp-profile")
+def _is_windows(platform: str | None = None) -> bool:
+    if platform is not None:
+        plat = str(platform).lower()
+        return plat in ("win32", "nt", "windows") or plat.startswith("win")
+    return os.name == "nt" or sys.platform.lower() in ("win32", "nt", "windows")
 
 
-def default_config_path() -> Path:
-    env = os.environ.get(ENV_CONFIG)
-    if env:
-        return Path(env).expanduser()
-    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(base) / "kessel" / "cdp.json"
+def _env_value(env: Mapping[str, str] | None, key: str) -> str:
+    source = os.environ if env is None else env
+    if key in source:
+        return source.get(key) or ""
+    wanted = key.casefold()
+    for name, value in source.items():
+        if str(name).casefold() == wanted:
+            return str(value or "")
+    return ""
+
+
+def _home_dir(env: Mapping[str, str] | None) -> Path:
+    raw = _env_value(env, "USERPROFILE") or _env_value(env, "HOME")
+    if raw:
+        return Path(raw)
+    return Path.home()
+
+
+def _join_path(base: str | Path, *parts: str) -> Path:
+    text = str(base)
+    if os.name == "nt" or "\\" in text or (len(text) > 1 and text[1] == ":"):
+        return Path(ntpath.normpath(ntpath.join(text, *parts)))
+    return Path(text).joinpath(*parts)
+
+
+def _local_appdata_dir(env: Mapping[str, str] | None = None) -> str:
+    raw = _env_value(env, "LOCALAPPDATA")
+    if raw:
+        return raw
+    return str(_home_dir(env) / "AppData" / "Local")
+
+
+def _appdata_dir(env: Mapping[str, str] | None = None) -> str:
+    raw = _env_value(env, "APPDATA")
+    if raw:
+        return raw
+    return str(_home_dir(env) / "AppData" / "Roaming")
+
+
+def _default_profile_dir(
+    env: Mapping[str, str] | None = None, platform: str | None = None
+) -> str:
+    if _is_windows(platform):
+        return str(_join_path(_local_appdata_dir(env), "kessel", "brave-cdp-profile"))
+    base = _env_value(env, "XDG_DATA_HOME") or str(_home_dir(env) / ".local/share")
+    return str(_join_path(base, "kessel", "brave-cdp-profile"))
+
+
+def default_config_path(
+    env: Mapping[str, str] | None = None, platform: str | None = None
+) -> Path:
+    override = _env_value(env, ENV_CONFIG)
+    if override:
+        return Path(override).expanduser()
+    if _is_windows(platform):
+        return _join_path(_appdata_dir(env), "kessel", "cdp.json")
+    base = _env_value(env, "XDG_CONFIG_HOME") or str(_home_dir(env) / ".config")
+    return _join_path(base, "kessel", "cdp.json")
+
+
+def _default_browser(
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    *,
+    which: Callable[[str], str | None] | None = None,
+    isfile: Callable[[str], bool] | None = None,
+) -> str:
+    if not _is_windows(platform):
+        return "brave"
+    for name in ("brave", "edge", "chrome", "chromium", "vivaldi"):
+        if env is None and platform is None and which is None and isfile is None:
+            found = resolve_browser_binary(name)
+        else:
+            found = resolve_browser_binary(
+                name, env=env, platform=platform, which=which, isfile=isfile
+            )
+        if found:
+            return name
+    return "edge"
 
 
 @dataclass
@@ -92,7 +185,7 @@ class CdpConfig:
     host: str = "127.0.0.1"
     port: int = 9222
     profile_dir: str = field(default_factory=_default_profile_dir)
-    browser: str = "brave"
+    browser: str = field(default_factory=_default_browser)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -125,7 +218,9 @@ def _validate_port(port: Any) -> int:
     return port
 
 
-def _forbidden_profile_roots() -> tuple[list[Path], list[Path]]:
+def _forbidden_profile_roots(
+    env: Mapping[str, str] | None = None, platform: str | None = None
+) -> tuple[list[Path], list[Path]]:
     """Return (exact-match paths, paths that also forbid ancestors and descendants)."""
     home = Path.home()
     cfg = home / ".config"
@@ -139,9 +234,37 @@ def _forbidden_profile_roots() -> tuple[list[Path], list[Path]]:
         home / "Library" / "Application Support" / "Google" / "Chrome",
         home / "Library" / "Application Support" / "Chromium",
         home / "AppData" / "Local" / "BraveSoftware",
+        home / "AppData" / "Local" / "Chromium",
         home / "AppData" / "Local" / "Google" / "Chrome",
         home / "AppData" / "Local" / "Microsoft" / "Edge",
+        home / "AppData" / "Local" / "Vivaldi",
+        home / "AppData" / "Roaming" / "BraveSoftware",
+        home / "AppData" / "Roaming" / "Chromium",
+        home / "AppData" / "Roaming" / "Google" / "Chrome",
+        home / "AppData" / "Roaming" / "Microsoft" / "Edge",
+        home / "AppData" / "Roaming" / "Vivaldi",
     ]
+    local = _env_value(env, "LOCALAPPDATA")
+    if local:
+        local_root = Path(local)
+        guarded.extend([
+            local_root / "BraveSoftware",
+            local_root / "Chromium",
+            local_root / "Google" / "Chrome",
+            local_root / "Google" / "Chrome Beta",
+            local_root / "Microsoft" / "Edge",
+            local_root / "Vivaldi",
+        ])
+    roaming = _env_value(env, "APPDATA")
+    if roaming:
+        roaming_root = Path(roaming)
+        guarded.extend([
+            roaming_root / "BraveSoftware",
+            roaming_root / "Chromium",
+            roaming_root / "Google" / "Chrome",
+            roaming_root / "Microsoft" / "Edge",
+            roaming_root / "Vivaldi",
+        ])
     try:
         guarded.extend(p for p in cfg.iterdir() if p.name.startswith("google-chrome"))
     except OSError:
@@ -157,11 +280,16 @@ def _resolve(path: Path) -> Path:
         return path.expanduser().absolute()
 
 
-def validate_profile_dir(profile_dir: str | Path) -> Path:
+def validate_profile_dir(
+    profile_dir: str | Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+) -> Path:
     if not str(profile_dir).strip():
         raise CdpSecurityError("CDP profile_dir must not be empty.")
     target = _resolve(Path(profile_dir))
-    exact, guarded = _forbidden_profile_roots()
+    exact, guarded = _forbidden_profile_roots(env=env, platform=platform)
     for bad in exact:
         if target == _resolve(bad):
             raise CdpSecurityError(f"Refusing CDP profile_dir {str(target)!r}: too broad.")
@@ -174,20 +302,32 @@ def validate_profile_dir(profile_dir: str | Path) -> Path:
     return target
 
 
-def load_cdp_config(path: str | Path | None = None) -> CdpConfig:
+def load_cdp_config(
+    path: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+) -> CdpConfig:
     """Load the toggle file; missing/corrupt files yield the disabled default.
 
     A parseable file with a non-loopback host or invalid port raises, so a
     tampered config can never silently widen the attack surface.
     """
-    cfg_path = Path(path).expanduser() if path else default_config_path()
+    cfg_path = (
+        Path(path).expanduser()
+        if path
+        else default_config_path(env=env, platform=platform)
+    )
+    base = CdpConfig(
+        profile_dir=_default_profile_dir(env=env, platform=platform),
+        browser=_default_browser(env=env, platform=platform),
+    )
     try:
         raw = json.loads(cfg_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return CdpConfig()
+        return base
     if not isinstance(raw, dict):
-        return CdpConfig()
-    base = CdpConfig()
+        return base
     host = raw.get("host", base.host)
     port = raw.get("port", base.port)
     profile = raw.get("profile_dir", base.profile_dir)
@@ -202,10 +342,20 @@ def load_cdp_config(path: str | Path | None = None) -> CdpConfig:
     return cfg
 
 
-def save_cdp_config(cfg: CdpConfig, path: str | Path | None = None) -> Path:
+def save_cdp_config(
+    cfg: CdpConfig,
+    path: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+) -> Path:
     validate_loopback_host(cfg.host)
     _validate_port(cfg.port)
-    target = Path(path).expanduser() if path else default_config_path()
+    target = (
+        Path(path).expanduser()
+        if path
+        else default_config_path(env=env, platform=platform)
+    )
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".cdp-", suffix=".tmp", dir=str(target.parent))
     try:
@@ -247,13 +397,69 @@ def toggle_cdp(path: str | Path | None = None) -> CdpConfig:
 # ---------------------------------------------------------------------------
 
 
-def resolve_browser_binary(browser: str) -> str | None:
+def _browser_family(name: str) -> str | None:
+    key = name.strip().lower()
+    if key in _BROWSER_BINARIES:
+        return key
+    for family, aliases in _BROWSER_BINARIES.items():
+        if key in {alias.lower() for alias in aliases}:
+            return family
+    return None
+
+
+def _windows_browser_roots(env: Mapping[str, str] | None) -> list[str]:
+    drive = (_env_value(env, "SystemDrive") or "C:").rstrip("\\/")
+    program_files = (
+        _env_value(env, "PROGRAMFILES")
+        or _env_value(env, "PROGRAMW6432")
+        or f"{drive}\\Program Files"
+    )
+    program_files_x86 = (
+        _env_value(env, "PROGRAMFILES(X86)")
+        or f"{drive}\\Program Files (x86)"
+    )
+    local = _local_appdata_dir(env)
+    return [program_files, program_files_x86, local]
+
+
+def resolve_browser_binary(
+    browser: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    which: Callable[[str], str | None] | None = None,
+    isfile: Callable[[str], bool] | None = None,
+) -> str | None:
     name = (browser or "").strip()
     candidates = _BROWSER_BINARIES.get(name.lower(), (name,) if name else ())
     for cand in candidates:
-        found = shutil.which(cand)
+        if which is not None:
+            found = which(cand)
+        elif env is None:
+            found = shutil.which(cand)
+        else:
+            env_path = _env_value(env, "PATH")
+            if not env_path:
+                found = None
+            else:
+                try:
+                    found = shutil.which(cand, path=env_path)
+                except TypeError:
+                    found = shutil.which(cand)
         if found:
             return found
+    if not name or not _is_windows(platform):
+        return None
+    family = _browser_family(name)
+    relpaths = _WINDOWS_BROWSER_RELPATHS.get(family or "")
+    if not relpaths:
+        return None
+    isfile_fn = os.path.isfile if isfile is None else isfile
+    for root in _windows_browser_roots(env):
+        for rel in relpaths:
+            candidate = _join_path(root, *rel)
+            if isfile_fn(str(candidate)):
+                return str(candidate)
     return None
 
 
@@ -297,11 +503,14 @@ def launch_cdp_browser(
     config_path: str | Path | None = None,
     url: str | None = None,
     spawn: bool = True,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
 ) -> dict[str, Any]:
-    cfg = cfg or load_cdp_config(config_path)
+    is_win = _is_windows(platform)
+    cfg = cfg or load_cdp_config(config_path, env=env, platform=platform)
     host = validate_loopback_host(cfg.host)
     port = _validate_port(cfg.port)
-    profile = validate_profile_dir(cfg.profile_dir)
+    profile = validate_profile_dir(cfg.profile_dir, env=env, platform=platform)
     info: dict[str, Any] = {
         "host": host,
         "port": port,
@@ -310,9 +519,15 @@ def launch_cdp_browser(
     }
     if _is_reachable(host, port, 0.3):
         return {"ok": True, "already_running": True, **info}
-    if url is not None and url.startswith("-"):
+    clean_url = url.strip() if url is not None else None
+    if clean_url is not None and (
+        clean_url.startswith("-") or (is_win and clean_url.startswith("/"))
+    ):
         raise CdpError(f"Refusing URL {url!r}: looks like a command-line option.")
-    binary = resolve_browser_binary(cfg.browser)
+    if env is None and platform is None:
+        binary = resolve_browser_binary(cfg.browser)
+    else:
+        binary = resolve_browser_binary(cfg.browser, env=env, platform=platform)
     if binary is None:
         return {
             "ok": False,
@@ -329,19 +544,25 @@ def launch_cdp_browser(
         "--no-first-run",
         "--no-default-browser-check",
     ]
-    if needs_basic_password_store():
+    if needs_basic_password_store(env):
         argv.append("--password-store=basic")
-    if url:
-        argv.append(url)
+    if clean_url:
+        argv.append(clean_url)
     result = {"ok": True, "already_running": False, "spawned": False, "argv": argv, **info}
+    if is_win and not windows_is_direct_exe(str(binary)):
+        for value in (binary, *argv[1:]):
+            if ch := windows_cmd_unsafe_char(str(value)):
+                message = (
+                    f"Refusing to launch {binary!r} through cmd.exe: {str(value)!r} contains shell "
+                    f"metacharacter {ch!r}. Launch the real .exe directly or remove the metacharacter."
+                )
+                return {**result, "ok": False, "code": "spawn_failed", "message": message}
     if not spawn:
         return result
     profile.mkdir(parents=True, exist_ok=True)
     kwargs: dict[str, Any] = {}
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-        )
+    if is_win:
+        kwargs["creationflags"] = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
     try:
@@ -374,12 +595,89 @@ def _argv_has_profile(raw: bytes, needle: bytes, profile_bytes: bytes) -> bool:
     return False
 
 
-def isolated_browser_pids(profile: str | Path, proc_root: str | Path = "/proc") -> list[int]:
+def _windows_process_list() -> list[tuple[int, str]]:
+    """``(pid, command line)`` for running processes via CIM (stdlib-only, no extra packages)."""
+    script = (
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+        "Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine | "
+        "ConvertTo-Json -Compress"
+    )
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = _CREATE_NO_WINDOW
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            **kwargs,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if res.returncode != 0 or not (res.stdout or "").strip():
+        return []
+    try:
+        data = json.loads(res.stdout)
+    except ValueError:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    out: list[tuple[int, str]] = []
+    for item in data or ():
+        if not isinstance(item, dict):
+            continue
+        pid, cmdline = item.get("ProcessId"), item.get("CommandLine")
+        if isinstance(pid, int) and isinstance(cmdline, str):
+            out.append((pid, cmdline))
+    return out
+
+
+def _windows_cmdline_has_profile(cmdline: str, profile: str) -> bool:
+    target = ntpath.normcase(ntpath.normpath(profile))
+    pattern = (
+        r'"--user-data-dir=([^"]*)"'
+        r'|--user-data-dir="([^"]*)"'
+        r'|--user-data-dir=([^\s"]+)'
+        r'|"--user-data-dir\s+([^"]*)"'
+        r'|--user-data-dir\s+"([^"]*)"'
+        r'|--user-data-dir\s+([^\s"]+)'
+    )
+    for match in re.finditer(pattern, cmdline, re.IGNORECASE):
+        value = next((g for g in match.groups() if g is not None), None)
+        if value is not None and ntpath.normcase(ntpath.normpath(value)) == target:
+            return True
+    return False
+
+
+def isolated_browser_pids(
+    profile: str | Path,
+    proc_root: str | Path = "/proc",
+    *,
+    platform: str | None = None,
+    processes: Callable[[], Iterable[tuple[int, str]]] | Iterable[tuple[int, str]] | None = None,
+) -> list[int]:
     """PIDs whose argv holds exactly ``--user-data-dir=<profile>``: only Kessel's isolated browser matches."""
-    profile_bytes = str(profile).encode()
-    needle = b"--user-data-dir=" + profile_bytes
     self_pid = os.getpid()
     pids: list[int] = []
+    use_windows = _is_windows(platform) and (
+        processes is not None or str(proc_root) == "/proc"
+    )
+    if use_windows:
+        if processes is None:
+            entries = _windows_process_list()
+        elif callable(processes):
+            entries = processes()
+        else:
+            entries = processes
+        for pid, cmdline in entries:
+            if int(pid) != self_pid and _windows_cmdline_has_profile(cmdline, str(profile)):
+                pids.append(int(pid))
+        return sorted(pids)
+    profile_bytes = str(profile).encode()
+    needle = b"--user-data-dir=" + profile_bytes
     try:
         entries = list(Path(proc_root).iterdir())
     except OSError:
@@ -429,6 +727,8 @@ def close_cdp_browser(
     timeout: float = 5.0,
     proc_root: str | Path = "/proc",
     kill: Callable[[int, int], None] = os.kill,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
 ) -> dict[str, Any]:
     """Close Kessel's isolated browser (never a personal one) and report what happened.
 
@@ -438,12 +738,12 @@ def close_cdp_browser(
     """
     import signal
 
-    cfg = cfg or load_cdp_config(config_path)
+    cfg = cfg or load_cdp_config(config_path, env=env, platform=platform)
     host = validate_loopback_host(cfg.host)
     port = _validate_port(cfg.port)
-    profile = validate_profile_dir(cfg.profile_dir)
+    profile = validate_profile_dir(cfg.profile_dir, env=env, platform=platform)
     info: dict[str, Any] = {"host": host, "port": port, "profile_dir": str(profile)}
-    pids = isolated_browser_pids(profile, proc_root)
+    pids = isolated_browser_pids(profile, proc_root, platform=platform)
     if not pids:
         return {"ok": True, "closed": False, "reason": "not_running", **info}
     method = None
@@ -457,10 +757,10 @@ def close_cdp_browser(
     deadline = time.monotonic() + timeout
 
     def _wait() -> list[int]:
-        left = isolated_browser_pids(profile, proc_root)
+        left = isolated_browser_pids(profile, proc_root, platform=platform)
         while left and time.monotonic() < deadline:
             time.sleep(0.1)
-            left = isolated_browser_pids(profile, proc_root)
+            left = isolated_browser_pids(profile, proc_root, platform=platform)
         return left
 
     left = _wait() if method else pids
@@ -468,7 +768,7 @@ def close_cdp_browser(
         for pid in left:
             try:
                 kill(pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
+            except (ProcessLookupError, PermissionError, OSError):
                 pass
         deadline = time.monotonic() + timeout
         method = f"{method}+SIGTERM" if method else "SIGTERM"

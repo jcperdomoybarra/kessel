@@ -653,5 +653,125 @@ class RapidOcrDownscaleTests(unittest.TestCase):
         self.assertEqual((lines[0].x, lines[0].w), (10, 20))
 
 
+class WindowsTesseractDiscoveryTests(unittest.TestCase):
+    """Phase 1C: find tesseract on Windows when it is not on PATH; Linux is untouched."""
+
+    def test_windows_finds_tesseract_in_each_standard_root(self):
+        import tempfile
+        from pathlib import Path
+
+        for root_key, rel in (
+            ("PROGRAMFILES", ("Tesseract-OCR", "tesseract.exe")),
+            ("PROGRAMFILES(X86)", ("Tesseract-OCR", "tesseract.exe")),
+            ("LOCALAPPDATA", ("Programs", "Tesseract-OCR", "tesseract.exe")),
+        ):
+            with self.subTest(root=root_key), tempfile.TemporaryDirectory() as tmp:
+                roots = {
+                    "PROGRAMFILES": Path(tmp) / "PF",
+                    "PROGRAMFILES(X86)": Path(tmp) / "PFX",
+                    "LOCALAPPDATA": Path(tmp) / "LAD",
+                }
+                exe = roots[root_key].joinpath(*rel)
+                exe.parent.mkdir(parents=True, exist_ok=True)
+                exe.write_text("", encoding="utf-8")
+                env = {k: str(v) for k, v in roots.items()}
+                found = P.resolve_tesseract_bin("tesseract", env=env, platform="win32",
+                                                which=lambda _n: None)
+                self.assertEqual(found, str(exe))
+
+    def test_windows_prefers_path_and_handles_env_case_insensitively(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "LAD"
+            exe = root / "Programs" / "Tesseract-OCR" / "tesseract.exe"
+            exe.parent.mkdir(parents=True, exist_ok=True)
+            exe.write_text("", encoding="utf-8")
+            env = {"localappdata": str(root),
+                   "PROGRAMFILES": str(Path(tmp) / "PF"),
+                   "PROGRAMFILES(X86)": str(Path(tmp) / "PFX")}
+            self.assertEqual(
+                P.resolve_tesseract_bin("tesseract", env=env, platform="win32",
+                                        which=lambda _n: None),
+                str(exe),
+            )
+        self.assertEqual(
+            P.resolve_tesseract_bin("tesseract", env={}, platform="win32",
+                                    which=lambda name: r"C:\Tools\tesseract.exe"
+                                    if name == "tesseract" else None),
+            r"C:\Tools\tesseract.exe",
+        )
+
+    def test_explicit_tesseract_bin_is_respected(self):
+        explicit = r"C:\Portable\Tesseract\tesseract.exe"
+        self.assertEqual(
+            P.resolve_tesseract_bin(explicit, env={}, platform="win32",
+                                    which=lambda _n: r"C:\Other\tesseract.exe"),
+            explicit,
+        )
+
+    def test_linux_resolution_does_not_change_behaviour(self):
+        self.assertEqual(
+            P.resolve_tesseract_bin("tesseract", env={"PROGRAMFILES": "/opt/pf"},
+                                    platform="linux", which=lambda _n: "/usr/bin/tesseract"),
+            "tesseract",
+        )
+
+    def test_resolved_binary_is_used_for_ocr_and_language_probe(self):
+        resolved = f"resolved-{self.id()}"
+        seen = []
+
+        def run(cmd, **kwargs):
+            seen.append(cmd)
+            if "--list-langs" in cmd:
+                return types.SimpleNamespace(returncode=0, stdout=b"List of available languages:\neng\nspa\n")
+            return types.SimpleNamespace(returncode=0, stdout=TSV_HEADER.encode(), stderr=b"")
+
+        with mock.patch.object(P, "resolve_tesseract_bin", return_value=resolved), \
+                mock.patch.object(P.subprocess, "run", side_effect=run):
+            P._installed_tesseract_langs.cache_clear()
+            P._ocr_tesseract_raw(b"png", 0.4, "tesseract")
+        self.assertEqual(seen[0][0], resolved)
+        self.assertEqual(seen[1][0], resolved)
+
+
+class WindowsNoWindowTests(unittest.TestCase):
+    def test_every_tesseract_subprocess_on_windows_uses_create_no_window(self):
+        seen = []
+
+        def run(cmd, **kwargs):
+            seen.append((cmd, kwargs))
+            if "--list-langs" in cmd:
+                return types.SimpleNamespace(returncode=0, stdout=b"List of available languages:\neng\n")
+            return types.SimpleNamespace(returncode=0, stdout=TSV_HEADER.encode(), stderr=b"")
+
+        name = f"tesseract-flags-{self.id()}"
+        P._installed_tesseract_langs.cache_clear()
+        with mock.patch.object(P, "_is_windows", return_value=True), \
+                mock.patch.object(P, "resolve_tesseract_bin", return_value=name), \
+                mock.patch.object(P.subprocess, "run", side_effect=run):
+            P._ocr_tesseract_raw(b"png", 0.4, name)
+        self.assertEqual(len(seen), 2)
+        for _, kwargs in seen:
+            self.assertEqual(kwargs.get("creationflags"), 0x08000000)
+
+    def test_linux_subprocesses_do_not_get_creationflags(self):
+        seen = []
+
+        def run(cmd, **kwargs):
+            seen.append(kwargs)
+            return types.SimpleNamespace(returncode=0, stdout=TSV_HEADER.encode(), stderr=b"")
+
+        name = f"tesseract-nix-{self.id()}"
+        with mock.patch.object(P, "_is_windows", return_value=False), \
+                mock.patch.object(P, "resolve_tesseract_bin", return_value=name), \
+                mock.patch.object(P, "_installed_tesseract_langs", return_value=frozenset()), \
+                mock.patch.object(P.subprocess, "run", side_effect=run):
+            P._ocr_tesseract_raw(b"png", 0.4, name)
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("creationflags", seen[0])
+
+
 if __name__ == "__main__":
     unittest.main()

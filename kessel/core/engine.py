@@ -113,6 +113,10 @@ class KesselEngine:
     def reports_modal(self) -> bool:
         return getattr(self.driver, "reports_modal", False) is True
 
+    @property
+    def close_prompt_before_close(self) -> bool:
+        return getattr(self.driver, "close_prompt_before_close", False) is True
+
     def is_dialog(self, window: Window | None) -> bool:
         """False where the driver does not report modality."""
         return self.reports_modal and window is not None and bool(window.modal or window.transient_for)

@@ -187,7 +187,8 @@ def omarchy_default_agent(ctx: setup_cmd.Context) -> str | None:
     name = ""
     if ctx.which("omarchy-default-agent"):
         try:
-            res = ctx.run(["omarchy-default-agent"], capture_output=True, text=True, check=False)
+            res = ctx.run(["omarchy-default-agent"], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", check=False)
             name = (res.stdout or "").strip()
         except OSError:
             name = ""

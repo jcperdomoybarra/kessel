@@ -15,8 +15,10 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import queue
 import select
 import sys
+import threading
 from typing import Any, Callable, Iterator, TextIO
 
 from kessel import __version__
@@ -26,6 +28,26 @@ from kessel.core.types import ActionResult, Snapshot
 
 RISK_MODES = ("enforce", "delegated", "off")
 DELIVERY_MODES = ("background", "foreground")
+
+
+def configure_utf8_stdio(*streams: TextIO | None) -> None:
+    """Force real stdio streams to UTF-8 regardless of the locale/PYTHONIOENCODING (Windows cp1252).
+
+    Rules (localhost/MCP NDJSON) carry arbitrary Unicode: reading with cp1252 mangles typed ``ñ``/``€``
+    into mojibake and writing with cp1252 raises UnicodeEncodeError on ``→``. Explicit text streams
+    (tests' StringIO) and custom wrappers without ``reconfigure`` are left untouched.
+    """
+    for stream in streams or (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        encoding = (getattr(stream, "encoding", "") or "").replace("_", "-").casefold()
+        if encoding in ("utf-8", "utf8"):
+            continue  # already UTF-8 (normal Linux): leave behaviour untouched
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
 
 
 class RpcError(Exception):
@@ -177,6 +199,9 @@ def _lines(stdin: TextIO, idle_timeout: float | None) -> Iterator[str]:
     if fd is None:
         yield from stdin
         return
+    if os.name == "nt":
+        yield from _lines_windows(fd, idle_timeout)
+        return
     buf = b""
     while True:
         while b"\n" not in buf:
@@ -188,6 +213,41 @@ def _lines(stdin: TextIO, idle_timeout: float | None) -> Iterator[str]:
                     yield buf.decode("utf-8", errors="replace")
                 return
             buf += chunk
+        line, buf = buf.split(b"\n", 1)
+        yield line.decode("utf-8", errors="replace") + "\n"
+
+
+def _lines_windows(fd: int, idle_timeout: float) -> Iterator[str]:
+    """Windows pipes cannot be polled with select(); read them on a daemon thread and time out on the queue."""
+    chunks: "queue.Queue[bytes]" = queue.Queue()
+
+    def reader() -> None:
+        try:
+            while True:
+                chunk = os.read(fd, 65536)
+                chunks.put(chunk)
+                if not chunk:
+                    return
+        except OSError:
+            chunks.put(b"")
+
+    threading.Thread(target=reader, daemon=True).start()
+    buf = b""
+    eof = False
+    while True:
+        while b"\n" not in buf:
+            if eof:
+                if buf:
+                    yield buf.decode("utf-8", errors="replace")
+                return
+            try:
+                chunk = chunks.get(timeout=idle_timeout)
+            except queue.Empty:
+                return  # idle: exit so the session holds no memory until the next call
+            if not chunk:
+                eof = True
+            else:
+                buf += chunk
         line, buf = buf.split(b"\n", 1)
         yield line.decode("utf-8", errors="replace") + "\n"
 
@@ -208,13 +268,17 @@ def serve(
     *, engine: KesselEngine | None = None, risk_mode: str = "enforce", driver_spec: str | None = None,
     stdin: TextIO | None = None, stdout: TextIO | None = None, idle_timeout: float | None = None,
 ) -> int:
+    configure_utf8_stdio(stdin if stdin is not None else sys.stdin,
+                         stdout if stdout is not None else sys.stdout)
+    if stdout is None:
+        configure_utf8_stdio(sys.stderr)
     engine = engine or KesselEngine(load_driver(driver_spec))
     engine.risk_guard = RiskGuard(risk_mode)
-    out = stdout or sys.stdout
+    out = stdout if stdout is not None else sys.stdout
     if stdout is None:
         sys.stdout = sys.stderr  # stray prints from drivers must never corrupt the protocol
     try:
-        return StdioServer(engine).serve(stdin or sys.stdin, out, idle_timeout)
+        return StdioServer(engine).serve(stdin if stdin is not None else sys.stdin, out, idle_timeout)
     except KeyboardInterrupt:
         return 0
     finally:

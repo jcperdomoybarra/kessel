@@ -177,12 +177,13 @@ class HyprlandClient:
                     chunks.append(chunk)
         except OSError as e:
             raise HyprlandError(f"Hyprland socket error: {e}") from e
-        return b"".join(chunks).decode(errors="replace")
+        return b"".join(chunks).decode("utf-8", errors="replace")
 
     def _hyprctl(self, args: list[str], as_json: bool) -> str:
         cmd = ["hyprctl", *(["-j"] if as_json else []), *args]
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=max(self.timeout, 2.0))
+            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=max(self.timeout, 2.0))
         except (OSError, subprocess.SubprocessError) as e:
             raise HyprlandError(f"hyprctl failed: {e}") from e
         if r.returncode != 0:

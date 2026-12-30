@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import base64
 import ntpath
+import shutil
 import time
 import uuid
 from collections.abc import Callable
 
+from ...common.som import annotate_som_png, encode_rgb_png
+from ...common.text import norm_text, shows_written
 from ...core.driver import OSDriver
 from ...core.types import ActionResult, DoctorCheck, Element, MediaState, Snapshot, Window
-from ..linux_common.atspi_actions import norm_text, shows_written
-from ..linux_common.som import annotate_som_png, encode_rgb_png
 from .uia import CLICKABLE_ROLES, TEXT_FIELD_ROLES, UiaClient, UiaError, UiaNode, to_rect
 from .win32 import CLOAKED_SHELL, WHEEL_DELTA, Win32Api, Win32Error, WindowInfo
 
@@ -93,6 +94,7 @@ def _uia_fail(action: str, error: UiaError, delivery_mode: str) -> ActionResult:
 class WindowsUiaDriver(OSDriver):
     name = "windows_uia"
     reports_modal = True
+    close_prompt_before_close = True
 
     def __init__(self, win32: Win32Api | None = None, uia: UiaClient | None = None) -> None:
         self.win32 = win32 or Win32Api()
@@ -126,6 +128,22 @@ class WindowsUiaDriver(OSDriver):
         checks.append(DoctorCheck(
             "pillow", pillow, "set-of-marks annotation available" if pillow
             else "not installed: screenshots are not annotated (pip install Pillow)", required=False,
+        ))
+        try:
+            from ... import perception as perception_mod
+            tesseract = perception_mod.resolve_tesseract_bin()
+            tess_ok = bool(tesseract) and (tesseract != "tesseract" or shutil.which(tesseract) is not None)
+        except Exception:
+            tesseract, tess_ok = "tesseract", False
+        try:
+            import rapidocr_onnxruntime  # noqa: F401
+            rapid = True
+        except Exception:
+            rapid = False
+        ocr_bits = [f"tesseract: {tesseract}" if tess_ok else "tesseract not found",
+                    "rapidocr available" if rapid else "rapidocr unavailable"]
+        checks.append(DoctorCheck(
+            "ocr", tess_ok or rapid, "; ".join(ocr_bits), required=False,
         ))
         return checks
 
@@ -611,6 +629,17 @@ class WindowsUiaDriver(OSDriver):
             else:
                 self.win32.unicode_char(char)
 
+    def select_all_keys(self, window: Window) -> tuple[str | None, str]:
+        """Combo that selects all where the focus is; localized apps may not use Ctrl+A.
+
+        Spanish Windows Notepad ("Bloc de notas") binds Ctrl+A to Archivo > Abrir; its Select All is Ctrl+E.
+        English Notepad (and the rest) keep Ctrl+A, so English/Linux behaviour is unchanged.
+        """
+        title = (window.title or "").casefold()
+        if (window.app or "").casefold() == "notepad" and "bloc de notas" in title:
+            return "ctrl+e", ""
+        return "ctrl+a", ""
+
     def _parse_combo(self, combo: str) -> tuple[tuple[int, ...], int]:
         tokens = [t.strip() for t in str(combo).strip().split("+")]
         if not all(tokens):
@@ -642,8 +671,16 @@ class WindowsUiaDriver(OSDriver):
         if delivery_mode != "foreground":
             return _foreground_required("keys", delivery_mode)
         try:
-            modifiers, vk = self._parse_combo(combo)
-            self._tap(vk, modifiers)
+            # A lone non-ASCII character (e.g. 'ñ', '€'): type it as Unicode, independent of the layout.
+            token = combo.strip() if isinstance(combo, str) else ""
+            lone_char = (len(token) == 1 and token.isprintable() and not token.isspace()
+                         and not token.isascii() and token.casefold() not in _KEYS
+                         and token.casefold() not in _MODIFIERS)
+            if lone_char:
+                self._type(token)
+            else:
+                modifiers, vk = self._parse_combo(combo)
+                self._tap(vk, modifiers)
         except ValueError as e:
             return _fail("keys", "invalid_combo", str(e), delivery_mode)
         except Win32Error as e:

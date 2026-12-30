@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 import struct
+import sys
 import threading
 import unittest
 from unittest import mock
@@ -114,6 +115,7 @@ class FakeHypr:
         return True
 
 
+@unittest.skipIf(sys.platform == "win32", "Linux-only: Wayland zwlr_virtual_pointer protocol")
 class WlrPointerTests(unittest.TestCase):
     def test_bind_nudge_click_scroll_and_destroy_wire_protocol(self):
         comp = MockWaylandCompositor(expose_wlr=True)

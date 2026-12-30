@@ -8,6 +8,8 @@ import json
 import os
 import socket
 import socketserver
+import subprocess
+import sys
 import struct
 import tempfile
 import threading
@@ -202,19 +204,33 @@ class ConfigTests(TempEnvCase):
     def test_defaults_disabled_when_missing(self) -> None:
         cfg = cdp.load_cdp_config(self.cfg_path)
         self.assertFalse(cfg.enabled)
-        self.assertEqual((cfg.host, cfg.port, cfg.browser), ("127.0.0.1", 9222, "brave"))
-        self.assertTrue(cfg.profile_dir.endswith("kessel/brave-cdp-profile"))
+        expected_browser = "brave" if sys.platform != "win32" else cdp._default_browser()
+        self.assertEqual((cfg.host, cfg.port, cfg.browser), ("127.0.0.1", 9222, expected_browser))
+        self.assertEqual(Path(cfg.profile_dir).parts[-2:], ("kessel", "brave-cdp-profile"))
 
     def test_default_paths_respect_xdg_and_env(self) -> None:
-        os.environ["XDG_CONFIG_HOME"] = str(self.tmp / "xc")
-        os.environ["XDG_DATA_HOME"] = str(self.tmp / "xd")
-        self.assertEqual(cdp.default_config_path(), self.tmp / "xc/kessel/cdp.json")
-        self.assertEqual(CdpConfig().profile_dir, str(self.tmp / "xd/kessel/brave-cdp-profile"))
+        if sys.platform == "win32":
+            os.environ["APPDATA"] = str(self.tmp / "ad")
+            os.environ["LOCALAPPDATA"] = str(self.tmp / "ld")
+            self.assertEqual(cdp.default_config_path(), self.tmp / "ad/kessel/cdp.json")
+            self.assertEqual(Path(CdpConfig().profile_dir),
+                             self.tmp / "ld/kessel/brave-cdp-profile")
+        else:
+            os.environ["XDG_CONFIG_HOME"] = str(self.tmp / "xc")
+            os.environ["XDG_DATA_HOME"] = str(self.tmp / "xd")
+            self.assertEqual(cdp.default_config_path(), self.tmp / "xc/kessel/cdp.json")
+            self.assertEqual(CdpConfig().profile_dir, str(self.tmp / "xd/kessel/brave-cdp-profile"))
         os.environ[cdp.ENV_CONFIG] = str(self.tmp / "override.json")
         self.assertEqual(cdp.default_config_path(), self.tmp / "override.json")
 
     def test_default_config_path_home_fallback(self) -> None:
-        self.assertEqual(cdp.default_config_path(), self.home / ".config/kessel/cdp.json")
+        if sys.platform == "win32":
+            for key in ("APPDATA", "LOCALAPPDATA"):
+                os.environ.pop(key, None)
+            expected = self.home / "AppData/Roaming/kessel/cdp.json"
+        else:
+            expected = self.home / ".config/kessel/cdp.json"
+        self.assertEqual(cdp.default_config_path(), expected)
 
     def test_save_load_roundtrip_atomic(self) -> None:
         target = self.tmp / "sub" / "cdp.json"
@@ -322,7 +338,8 @@ class SecurityTests(TempEnvCase):
 
 class LaunchTests(TempEnvCase):
     def _cfg(self, port: int = 45999) -> CdpConfig:
-        return CdpConfig(enabled=True, port=port, profile_dir=str(self.home / ".local/share/kessel/p"))
+        return CdpConfig(enabled=True, port=port, profile_dir=str(self.home / ".local/share/kessel/p"),
+                         browser="brave")
 
     def test_argv_construction(self) -> None:
         cfg = self._cfg()
@@ -352,6 +369,7 @@ class LaunchTests(TempEnvCase):
             res = cdp.launch_cdp_browser(self._cfg(), url="https://example.com", spawn=False)
         self.assertEqual(res["argv"][-2:], ["--password-store=basic", "https://example.com"])
 
+    @unittest.skipIf(sys.platform == "win32", "Linux-only: D-Bus session bus / Secret Service")
     def test_needs_basic_password_store_only_off_the_login_bus(self) -> None:
         uid = os.getuid()
         self.assertFalse(cdp.needs_basic_password_store({"DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus"}))
@@ -360,7 +378,8 @@ class LaunchTests(TempEnvCase):
         self.assertFalse(cdp.needs_basic_password_store({}))  # no bus: Chromium already falls back to basic
 
     def test_browser_not_found(self) -> None:
-        with mock.patch("kessel.core.cdp.shutil.which", return_value=None):
+        with mock.patch("kessel.core.cdp.shutil.which", return_value=None), \
+                mock.patch("kessel.core.cdp.os.path.isfile", return_value=False):
             res = cdp.launch_cdp_browser(self._cfg(), spawn=False)
         self.assertFalse(res["ok"])
         self.assertEqual(res["code"], "browser_not_found")
@@ -374,7 +393,11 @@ class LaunchTests(TempEnvCase):
         self.assertTrue(res["spawned"])
         self.assertEqual(res["pid"], 4242)
         self.assertTrue(Path(cfg.profile_dir).is_dir())
-        self.assertTrue(popen.call_args.kwargs.get("start_new_session"))
+        kwargs = popen.call_args.kwargs
+        if os.name == "nt":
+            self.assertTrue(kwargs.get("creationflags", 0) & getattr(subprocess, "DETACHED_PROCESS", 0))
+        else:
+            self.assertTrue(kwargs.get("start_new_session"))
 
     def test_guards_run_before_anything(self) -> None:
         with self.assertRaises(CdpSecurityError):
@@ -384,6 +407,29 @@ class LaunchTests(TempEnvCase):
         with mock.patch("kessel.core.cdp.shutil.which", return_value="/usr/bin/brave"):
             with self.assertRaises(CdpError):
                 cdp.launch_cdp_browser(self._cfg(), url="--evil", spawn=False)
+
+    def test_url_with_leading_whitespace_option_is_rejected(self) -> None:
+        for bad in (" --evil", "\t--user-data-dir=x", "  --gpu-launcher=1"):
+            with self.subTest(url=bad), \
+                    mock.patch("kessel.core.cdp.shutil.which", return_value="/usr/bin/brave"):
+                with self.assertRaises(CdpError):
+                    cdp.launch_cdp_browser(self._cfg(), url=bad, spawn=False)
+
+    def test_url_is_stripped_before_passing_to_argv(self) -> None:
+        with mock.patch("kessel.core.cdp.shutil.which", return_value="/usr/bin/brave"), \
+                mock.patch.object(cdp, "needs_basic_password_store", return_value=False):
+            res = cdp.launch_cdp_browser(
+                self._cfg(), url="  https://example.com/x  ", spawn=False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["argv"][-1], "https://example.com/x")
+
+    def test_leading_slash_url_is_allowed_on_linux_and_stripped(self) -> None:
+        with mock.patch("kessel.core.cdp.shutil.which", return_value="/usr/bin/brave"), \
+                mock.patch.object(cdp, "needs_basic_password_store", return_value=False):
+            res = cdp.launch_cdp_browser(
+                self._cfg(), url="  /gpu-launcher=1  ", spawn=False, platform="linux")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["argv"][-1], "/gpu-launcher=1")
 
     def test_already_running_short_circuit(self) -> None:
         srv = MockCdpServer().start()
@@ -397,11 +443,13 @@ class LaunchTests(TempEnvCase):
         popen.assert_not_called()
 
     def test_resolve_browser_binary_fallbacks(self) -> None:
-        with mock.patch("kessel.core.cdp.shutil.which", side_effect=lambda n: f"/x/{n}" if n == "brave-browser" else None):
+        with mock.patch("kessel.core.cdp.shutil.which", side_effect=lambda n: f"/x/{n}" if n == "brave-browser" else None), \
+                mock.patch("kessel.core.cdp.os.path.isfile", return_value=False):
             self.assertEqual(cdp.resolve_browser_binary("brave"), "/x/brave-browser")
             self.assertIsNone(cdp.resolve_browser_binary("chromium"))
             self.assertEqual(cdp.resolve_browser_binary("brave-browser"), "/x/brave-browser")
-        with mock.patch("kessel.core.cdp.shutil.which", return_value=None):
+        with mock.patch("kessel.core.cdp.shutil.which", return_value=None), \
+                mock.patch("kessel.core.cdp.os.path.isfile", return_value=False):
             self.assertIsNone(cdp.resolve_browser_binary("brave"))
 
 
@@ -638,9 +686,10 @@ class ClientTests(TempEnvCase):
         self.assertTrue(st["reachable"])
         self.assertEqual(st["tabs"], 2)
         st = self.client.status()
+        expected_browser = "brave" if sys.platform != "win32" else cdp._default_browser()
         self.assertEqual(
             (st["enabled"], st["reachable"], st["tabs"], st["host"], st["port"], st["browser"]),
-            (True, True, 2, "127.0.0.1", self.srv.port, "brave"),
+            (True, True, 2, "127.0.0.1", self.srv.port, expected_browser),
         )
         self.assertIn("profile_dir", st)
 

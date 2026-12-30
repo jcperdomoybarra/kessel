@@ -583,7 +583,8 @@ class KesselProvider(ComputerUseProvider):
             print("kessel: executable not found (set KESSEL_PYTHON or KESSEL_BIN).")
             return 1
         try:
-            r = subprocess.run([*cmd[:-1], "doctor"], capture_output=True, text=True, timeout=30, env=_child_env())
+            r = subprocess.run([*cmd[:-1], "doctor"], capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=30, env=_child_env())
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
             print(f"kessel doctor failed: {e}")
             return 1

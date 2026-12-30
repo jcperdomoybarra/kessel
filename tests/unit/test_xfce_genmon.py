@@ -7,6 +7,7 @@ import io
 import json
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,6 +74,7 @@ class MarkupTests(unittest.TestCase):
         self.assertIn("&lt;boom&gt;", buf.getvalue())
 
 
+@unittest.skipIf(sys.platform == "win32", "Linux-only: XFCE genmon plugin lock/CLI")
 class ToggleTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -158,6 +160,7 @@ class FakeXfconf:
         return [c for c in self.calls if "-s" in c or "-r" in c]
 
 
+@unittest.skipIf(sys.platform == "win32", "Linux-only: XFCE panel installation")
 class InstallerTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

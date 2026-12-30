@@ -11,17 +11,20 @@ import bisect
 import functools
 import hashlib
 import io
+import ntpath
 import os
+import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
+from kessel.common.som import encode_rgb_png
 from kessel.core import textmatch
 from kessel.core.types import Element, Rect
-from kessel.drivers.linux_common.som import encode_rgb_png
 
 
 @dataclass
@@ -59,6 +62,90 @@ class OcrLine:
 # ---------------------------------------------------------------------------
 # OCR engines
 # ---------------------------------------------------------------------------
+
+CREATE_NO_WINDOW = 0x08000000
+
+
+def _is_windows(platform: str | None = None) -> bool:
+    if platform is not None:
+        plat = str(platform).lower()
+        return plat in ("win32", "nt", "windows") or plat.startswith("win")
+    return os.name == "nt" or sys.platform.lower() in ("win32", "nt", "windows") or sys.platform.lower().startswith("win")
+
+
+def _run_kwargs() -> dict[str, Any]:
+    """Windows: no console window may flash for a hidden tesseract run. Linux keeps its old call."""
+    return {"creationflags": CREATE_NO_WINDOW} if _is_windows() else {}
+
+
+def _env_get(env: Mapping[str, str] | None, key: str) -> str:
+    source = os.environ if env is None else env
+    if key in source:
+        return source.get(key) or ""
+    wanted = key.casefold()
+    for name, value in source.items():
+        if str(name).casefold() == wanted:
+            return str(value or "")
+    return ""
+
+
+def _join_windows_path(base: str, *parts: str) -> str:
+    text = str(base)
+    if os.name == "nt" or "\\" in text or (len(text) > 1 and text[1] == ":"):
+        return ntpath.normpath(ntpath.join(text, *parts))
+    return os.path.join(text, *parts)
+
+
+def _windows_tesseract_candidates(env: Mapping[str, str] | None) -> list[str]:
+    drive = (_env_get(env, "SystemDrive") or "C:").rstrip("\\/")
+    program_files = (
+        _env_get(env, "PROGRAMFILES")
+        or _env_get(env, "PROGRAMW6432")
+        or f"{drive}\\Program Files"
+    )
+    program_files_x86 = _env_get(env, "PROGRAMFILES(X86)") or f"{drive}\\Program Files (x86)"
+    local = _env_get(env, "LOCALAPPDATA")
+    if not local:
+        profile = _env_get(env, "USERPROFILE") or _env_get(env, "HOME")
+        if profile:
+            local = _join_windows_path(profile, "AppData", "Local")
+    out = [
+        _join_windows_path(program_files, "Tesseract-OCR", "tesseract.exe"),
+        _join_windows_path(program_files_x86, "Tesseract-OCR", "tesseract.exe"),
+    ]
+    if local:
+        out.append(_join_windows_path(local, "Programs", "Tesseract-OCR", "tesseract.exe"))
+    return out
+
+
+def resolve_tesseract_bin(
+    tesseract_bin: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    which: Callable[[str], str | None] | None = None,
+    isfile: Callable[[str], bool] | None = None,
+) -> str:
+    """The binary to run: an explicit caller value is kept as is; Windows searches PATH then the usual
+    install roots. Linux keeps returning ``tesseract`` exactly as before."""
+    requested = "tesseract" if not tesseract_bin else str(tesseract_bin)
+    if requested != "tesseract" or not _is_windows(platform):
+        return requested
+    if which is not None:
+        found = which(requested)
+    elif env is None:
+        found = shutil.which(requested)
+    else:
+        env_path = _env_get(env, "PATH")
+        found = shutil.which(requested, path=env_path) if env_path else None
+    if found:
+        return found
+    is_file = os.path.isfile if isfile is None else isfile
+    for candidate in _windows_tesseract_candidates(env):
+        if is_file(candidate):
+            return candidate
+    return requested
+
 
 RAPIDOCR_MAX_WIDTH = 1280
 _RAPID: Any = None
@@ -187,7 +274,8 @@ TESSERACT_LANGS = ("spa", "eng")
 def _installed_tesseract_langs(tesseract_bin: str) -> frozenset[str]:
     """What ``--list-langs`` reports, asked once per binary; empty if it fails or looks odd."""
     try:
-        proc = subprocess.run([tesseract_bin, "--list-langs"], capture_output=True, timeout=10, check=False)
+        proc = subprocess.run([tesseract_bin, "--list-langs"], capture_output=True, timeout=10, check=False,
+                              **_run_kwargs())
         if proc.returncode == 0:
             for stream in (proc.stdout, proc.stderr):  # tesseract 4.0 and older print to stderr
                 rows = stream.decode("utf-8", errors="replace").strip().splitlines()
@@ -202,6 +290,7 @@ def _tesseract_lang_args(tesseract_bin: str) -> list[str]:
     """``-l`` for the preferred language installed, or for every installed one of ``KESSEL_OCR_LANGS=spa+eng``;
     none at all, i.e. tesseract's default, when there is nothing to pick."""
     override = os.environ.get("KESSEL_OCR_LANGS", "").strip()
+    tesseract_bin = resolve_tesseract_bin(tesseract_bin)
     installed = _installed_tesseract_langs(tesseract_bin)
     langs = [lang for lang in (override.split("+") if override else TESSERACT_LANGS) if lang in installed]
     if not override:
@@ -431,6 +520,7 @@ def _ocr_coloured_cached(png_bytes: bytes, tesseract_bin: str) -> list[tuple[Ocr
 
 
 def _ocr_tesseract(png_bytes: bytes, min_conf: float, tesseract_bin: str, *, enlarge: bool = False) -> list[OcrLine]:
+    tesseract_bin = resolve_tesseract_bin(tesseract_bin)
     extra: list[tuple[OcrLine, tuple[int, int, int, int]]] = []
 
     def coloured() -> None:
@@ -467,6 +557,7 @@ def _ocr_threads() -> str:
 
 def _ocr_tesseract_raw(png_bytes: bytes, min_conf: float, tesseract_bin: str,
                        *, timeout: float = 60) -> list[OcrLine]:
+    tesseract_bin = resolve_tesseract_bin(tesseract_bin)
     env = {**os.environ, "OMP_THREAD_LIMIT": _ocr_threads()}
     proc = subprocess.run(
         [tesseract_bin, "stdin", "stdout", *_tesseract_lang_args(tesseract_bin), "--psm", "11", "tsv"],
@@ -475,6 +566,7 @@ def _ocr_tesseract_raw(png_bytes: bytes, min_conf: float, tesseract_bin: str,
         timeout=timeout,
         check=False,
         env=env,
+        **_run_kwargs(),
     )
     if proc.returncode != 0:
         raise RuntimeError(f"tesseract failed ({proc.returncode})")
@@ -486,7 +578,7 @@ def ocr_png(
     *,
     min_conf: float = 0.4,
     engine: str = "auto",
-    tesseract_bin: str = "tesseract",
+    tesseract_bin: str | None = None,
 ) -> tuple[list[OcrLine], str]:
     """OCR a PNG. Returns (lines sorted by (y, x), engine name).
 
@@ -495,6 +587,7 @@ def ocr_png(
     """
     if not png_bytes:
         return [], "none"
+    tesseract_bin = resolve_tesseract_bin(tesseract_bin)
     chosen = engine
     if chosen == "auto":
         env_eng = os.environ.get("KESSEL_OCR_ENGINE", "").strip().lower()

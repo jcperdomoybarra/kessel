@@ -26,11 +26,12 @@ from typing import Any, Callable, MutableMapping, TextIO
 
 from kessel import __version__
 from kessel.adapters.mcp.annotate import ANNOTATE_TOOL_DEF, is_annotate_available, send_annotate
+from kessel.adapters.mcp import launch as launch_mod
 from kessel.adapters.mcp.launch import (APP_ENV_PREFIX, find_secret_prompt, is_secret_prompt, normalize_app_key,
                                         opened_since, prompt_note, prompt_only_message, resolve_launch_command,
-                                        spawn_detached)
+                                        spawn_detached, windows_alias_match)
 from kessel.adapters.mcp.runner import MtpRunner, OPS as MTP_OPS, RETURN_IMAGE_MODES
-from kessel.cli.stdio_server import _lines, load_driver
+from kessel.cli.stdio_server import _lines, configure_utf8_stdio, load_driver
 from kessel.core.cdp import ENV_PINNED
 from kessel.core.engram import EngramStore
 from kessel.core.engine import KesselEngine
@@ -426,6 +427,27 @@ def _match_app_window(windows: list[Window], query: str, *, allow_title_substrin
     q_low = (query or "").strip().casefold()
     q_norm = normalize_app_key(query)
     if not q_norm:
+        return None
+    if launch_mod._is_windows():
+        if launch_mod._alias_group(query):
+            preds = [
+                lambda w: w.app.casefold() == q_low,
+                lambda w: normalize_app_key(w.app) == q_norm,
+                lambda w: windows_alias_match(query, w.app) or windows_alias_match(query, w.title),
+            ]
+        else:
+            preds = [
+                lambda w: w.app.casefold() == q_low,
+                lambda w: normalize_app_key(w.app) == q_norm,
+                lambda w: q_norm in normalize_app_key(w.app),
+                lambda w: normalize_app_key(w.title) == q_norm,
+            ]
+            if allow_title_substring:
+                preds.append(lambda w: q_norm in normalize_app_key(w.title))
+        for pred in preds:
+            matches = [w for w in windows if pred(w)]
+            if matches:
+                return next((w for w in matches if w.on_screen), matches[0])
         return None
     preds = [
         lambda w: w.app.casefold() == q_low,
@@ -1230,6 +1252,10 @@ def serve(
     perception: Any = None, engram: Any = None,
     allowed_tools: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> int:
+    configure_utf8_stdio(stdin if stdin is not None else sys.stdin,
+                         stdout if stdout is not None else sys.stdout)
+    if stdout is None:
+        configure_utf8_stdio(sys.stderr)
     pinned = bool(os.environ.get(ENV_PINNED))
     if engine is None and not pinned and _bot_only():
         return _serve_bot_only(risk_mode, driver_spec, allowed_tools, stdin, stdout, idle_timeout)
@@ -1243,13 +1269,13 @@ def serve(
         perception = _load_perception()
     if engram is None and not driver_spec:
         engram = EngramStore()
-    out = stdout or sys.stdout
+    out = stdout if stdout is not None else sys.stdout
     if stdout is None:
         sys.stdout = sys.stderr  # stray prints from drivers/GTK must never corrupt the protocol
     try:
         return McpServer(
             engine, perception=perception, engram=engram, allowed_tools=allowed_tools
-        ).serve(stdin or sys.stdin, out, idle_timeout)
+        ).serve(stdin if stdin is not None else sys.stdin, out, idle_timeout)
     except (KeyboardInterrupt, BrokenPipeError):
         return 0
     finally:

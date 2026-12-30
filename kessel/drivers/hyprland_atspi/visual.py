@@ -8,7 +8,10 @@ Importable without ``gi`` and without ``PIL`` (SoM and fractional-scale resizing
 from __future__ import annotations
 
 import base64
-import fcntl  # noqa: F401  (tests patch ``visual.fcntl``/``os``/``time``: the shared module objects)
+try:
+    import fcntl  # noqa: F401  (tests patch ``visual.fcntl``/``os``/``time``: the shared module objects)
+except ImportError:  # pragma: no cover - Windows has no fcntl (Hyprland is Linux-only)
+    fcntl = None  # type: ignore[assignment]
 import os  # noqa: F401
 import subprocess
 import time  # noqa: F401
@@ -189,7 +192,7 @@ def _run_grim(command: list[str]) -> tuple[int, bytes, str]:
         r = subprocess.run(command, capture_output=True, timeout=GRIM_TIMEOUT)
     except (OSError, subprocess.SubprocessError) as e:
         return 127, b"", str(e)
-    return r.returncode, r.stdout, r.stderr.decode(errors="replace").strip()
+    return r.returncode, r.stdout, r.stderr.decode("utf-8", errors="replace").strip()
 
 
 def capture_screen(

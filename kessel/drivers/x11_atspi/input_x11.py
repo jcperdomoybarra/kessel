@@ -594,7 +594,7 @@ class X11Clipboard:
             )
         except (OSError, subprocess.SubprocessError):
             return None, ""
-        out = r.stdout.decode(errors="replace") if capture and r.stdout else ""
+        out = r.stdout.decode("utf-8", errors="replace") if capture and r.stdout else ""
         return r.returncode, out
 
     def _tool_set(self, tool: str, text: str) -> bool:

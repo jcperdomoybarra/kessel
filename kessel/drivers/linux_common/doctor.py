@@ -6,6 +6,7 @@ import glob
 import importlib.util
 import os
 
+from ...common.doctor import format_doctor  # noqa: F401  (re-export)
 from ...core.types import DoctorCheck
 from .atspi import AtspiClient
 
@@ -56,18 +57,4 @@ def check_pillow(required: bool = False) -> DoctorCheck:
     return DoctorCheck("pillow", False, "PIL not installed (only needed for visual SoM)", required=required)
 
 
-def format_doctor(checks: list[DoctorCheck]) -> str:
-    lines = []
-    for c in checks:
-        mark = "ok  " if c.ok else ("FAIL" if c.required else "warn")
-        lines.append(f"[{mark}] {c.name}: {c.detail}")
-    failed = sum(1 for c in checks if not c.ok and c.required)
-    warned = sum(1 for c in checks if not c.ok and not c.required)
-    lines.append("")
-    lines.append(
-        "All required checks passed." if not failed else f"{failed} required check(s) failed."
-        + (f" {warned} warning(s)." if warned else "")
-    )
-    if not failed and warned:
-        lines[-1] += f" {warned} warning(s)."
-    return "\n".join(lines)
+

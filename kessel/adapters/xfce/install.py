@@ -106,7 +106,8 @@ class Installer:
 
     def _query(self, argv: tuple[str, ...]) -> str:
         try:
-            proc = self.run(list(argv), env=self.env, capture_output=True, text=True, timeout=15, check=False)
+            proc = self.run(list(argv), env=self.env, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=15, check=False)
         except (OSError, subprocess.SubprocessError) as exc:
             raise InstallError(f"No se pudo ejecutar {argv[0]}: {exc}") from exc
         if proc.returncode != 0:

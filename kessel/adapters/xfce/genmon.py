@@ -10,7 +10,10 @@ The ``*click`` tags hold a raw command line split by ``g_shell_parse_argv`` (no 
 from __future__ import annotations
 
 import argparse
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no fcntl (XFCE is Linux-only)
+    fcntl = None  # type: ignore[assignment]
 import html
 import json
 import os
@@ -153,6 +156,8 @@ def toggle() -> int:
                 env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=20,
                 check=False,
             )

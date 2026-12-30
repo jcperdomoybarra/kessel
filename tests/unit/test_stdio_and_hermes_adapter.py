@@ -166,6 +166,46 @@ class StdioServerTests(unittest.TestCase):
         self.assertEqual(serve(engine=KesselEngine(make_driver()), stdin=stdin, stdout=out, idle_timeout=0.01), 0)
         self.assertTrue(json.loads(out.getvalue())["ok"])
 
+    def test_utf8_stdio_roundtrip_with_cp1252_locale(self):
+        env = _child_env()
+        env["PYTHONUTF8"] = "0"
+        env["PYTHONIOENCODING"] = "cp1252"
+        cmd = [sys.executable, "-m", "kessel.cli.main", "serve-stdio", "--driver",
+               "tests.unit.stdio_mock:make_unicode_driver"]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=env, cwd=REPO)
+
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                with contextlib.suppress(OSError):
+                    stream.close()
+
+        self.addCleanup(cleanup)
+        text = "Kessel ñ € →"
+        raw = {"id": 1, "method": "type_text", "params": {"text": text, "delivery_mode": "foreground"}}
+        escaped = {"id": 2, "method": "type_text", "params": {"text": text, "delivery_mode": "foreground"}}
+        proc.stdin.write((
+            json.dumps(raw, ensure_ascii=False) + "\n"
+            + json.dumps(escaped, ensure_ascii=True) + "\n"
+            + json.dumps({"id": 3, "method": "ping"}) + "\n"
+        ).encode("utf-8"))
+        proc.stdin.close()
+        out = proc.stdout.read().decode("utf-8")
+        err = proc.stderr.read().decode("utf-8", "replace")
+        proc.wait(timeout=10)
+        self.assertEqual(proc.returncode, 0, err)
+        lines = out.splitlines()
+        self.assertEqual([json.loads(line)["id"] for line in lines], [1, 2, 3], out)
+        for line in lines[:2]:
+            result = json.loads(line)["result"]
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["readback"], text)
+            self.assertEqual(result["data"]["codepoints"], [ord(c) for c in text])
+            self.assertIn(text, result["message"])
+
     def test_stray_prints_never_reach_the_protocol(self):
         from kessel.cli.stdio_server import serve
         from kessel.core.engine import KesselEngine

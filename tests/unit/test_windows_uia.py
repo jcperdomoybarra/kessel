@@ -494,6 +494,14 @@ class RawInputTests(FastWaits):
         win32.blocked = True
         self.assertEqual(driver.keys("a", delivery_mode="foreground").code, "keys_failed")
 
+    def test_keys_single_non_ascii_character_uses_unicode_input(self):
+        driver, win32, _ = build()
+        for char in ("ñ", "€", "→"):
+            win32.events.clear()
+            result = driver.keys(char, delivery_mode="foreground")
+            self.assertTrue(result.ok, (char, result))
+            self.assertEqual(win32.events, [("char", char)], char)
+
     def test_type_text(self):
         driver, win32, _ = build()
         self.assertTrue(driver.type_text("é\t€", delivery_mode="foreground").ok)
@@ -604,6 +612,16 @@ class DoctorTests(unittest.TestCase):
         self.assertFalse({c.name: c for c in driver.doctor()}["desktop"].ok)
 
 
+    def test_doctor_reports_ocr_discovery_as_optional(self):
+        driver, win32, backend = build()
+        with mock.patch("kessel.perception.resolve_tesseract_bin",
+                        return_value=r"C:\Program Files\Tesseract-OCR\tesseract.exe"):
+            checks = {c.name: c for c in driver.doctor()}
+        self.assertIn("ocr", checks)
+        self.assertFalse(checks["ocr"].required)
+        self.assertIn(r"C:\Program Files\Tesseract-OCR\tesseract.exe", checks["ocr"].detail)
+
+
 class FakeElement:
     """A cached ``IUIAutomationElement``."""
 
@@ -657,6 +675,8 @@ class ComtypesBackendTests(unittest.TestCase):
         self.root = FakeElement({30003: U.WINDOW}, [self.button, self.pane])
         automation = mock.Mock(ControlViewWalker=FakeWalker(self.root))
         automation.ElementFromHandleBuildCache.return_value = self.root
+        automation.ReservedNotSupportedValue = object()
+        self.automation = automation
         self.backend = U.ComtypesUiaBackend(lambda: (automation, types.SimpleNamespace(
             IUIAutomationValuePattern="value", IUIAutomationInvokePattern="invoke")))
 
@@ -684,6 +704,35 @@ class ComtypesBackendTests(unittest.TestCase):
         self.button.props["gone"] = True
         self.assertIsNone(self.backend.refresh(self.button))
 
+    def test_not_supported_sentinel_is_treated_as_missing(self):
+        sentinel = object()
+        self.automation.ReservedNotSupportedValue = sentinel
+        value = mock.Mock(CurrentValue="typed")
+        unknown = mock.Mock()
+        unknown.QueryInterface.return_value = value
+        element = FakeElement(
+            {30003: U.EDIT, 30005: sentinel, 30010: True, 30019: sentinel, 30022: sentinel,
+             30001: sentinel, 30031: sentinel, 30043: True, 30045: sentinel, 30046: sentinel,
+             30079: sentinel, 30086: sentinel, 30096: sentinel},
+            patterns={10002: unknown},
+        )
+        element.GetCurrentPropertyValue = lambda prop: sentinel if prop == 30008 else element.props.get(prop)
+        root = FakeElement({30003: U.WINDOW}, [element])
+        self.automation.ElementFromHandleBuildCache.return_value = root
+        automation = self.automation
+        self.automation.ControlViewWalker = FakeWalker(root)
+        self.backend = U.ComtypesUiaBackend(lambda: (automation, types.SimpleNamespace(
+            IUIAutomationValuePattern="value", IUIAutomationInvokePattern="invoke")))
+        nodes, _ = self.backend.read_tree(APP)
+        node = nodes[1]
+        self.assertEqual((node.name, node.password, node.rect, node.offscreen), ("", False, None, False))
+        self.assertEqual((node.toggle_state, node.selected, node.read_only, node.is_default),
+                         (None, None, False, False))
+        self.assertEqual(node.patterns, {"value"})
+        self.assertEqual(node.value, "")
+        self.assertFalse(self.backend.has_focus(element))
+        self.assertEqual(self.backend.get_value(element), "typed")
+
     def test_loader_failure_is_reported_not_raised(self):
         def loader():
             raise ImportError("No module named 'comtypes'")
@@ -691,6 +740,25 @@ class ComtypesBackendTests(unittest.TestCase):
         backend = U.ComtypesUiaBackend(loader)
         self.assertFalse(backend.available)
         self.assertIn("comtypes", backend.error)
+
+
+class SelectAllShortcutTests(unittest.TestCase):
+    """Spanish Notepad binds Ctrl+A to Abrir; select-all is Ctrl+E there."""
+
+    def test_spanish_notepad_uses_ctrl_e(self):
+        driver = object.__new__(WindowsUiaDriver)
+        win = Window(APP_ID, 1, "notepad", "Sin título: Bloc de notas", focused=True)
+        self.assertEqual(driver.select_all_keys(win), ("ctrl+e", ""))
+        win2 = Window(APP_ID, 1, "notepad", "*borrador.txt: Bloc de notas", focused=True)
+        self.assertEqual(driver.select_all_keys(win2), ("ctrl+e", ""))
+
+    def test_english_notepad_and_other_apps_keep_ctrl_a(self):
+        driver = object.__new__(WindowsUiaDriver)
+        for app, title in (("notepad", "Untitled - Notepad"), ("calc", "Calculadora"),
+                           ("code", "file - Visual Studio Code")):
+            with self.subTest(app=app):
+                win = Window(APP_ID, 1, app, title, focused=True)
+                self.assertEqual(driver.select_all_keys(win), ("ctrl+a", ""))
 
 
 class RegistrationTests(unittest.TestCase):

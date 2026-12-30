@@ -14,7 +14,7 @@ from kessel.cli import setup_cmd as sc
 
 def harness(tmp_path: Path, name: str) -> sc.Harness:
     home = tmp_path / "home"
-    ctx = sc.Context(home=home, config_home=home / ".config", env={"HOME": str(home)})
+    ctx = sc.Context(home=home, config_home=home / ".config", env={"HOME": str(home)}, platform="linux")
     return sc.harness_table(ctx)[name]
 
 
@@ -80,7 +80,7 @@ def run_setup(tmp_path: Path, **kw):
     home = tmp_path / "home"
     out, err = io.StringIO(), io.StringIO()
     ctx = sc.Context(home=home, config_home=home / ".config", env={"HOME": str(home)}, which=lambda n: None,
-                     is_tty=lambda: False, out=out, err=err)
+                     is_tty=lambda: False, out=out, err=err, platform="linux")
     args = Namespace(harness=["opencode"], dry_run=True, uninstall=False, install_deps=False, ocr_lang=[], **kw)
     return sc.run_setup(args, ctx), out.getvalue(), err.getvalue()
 
@@ -108,6 +108,6 @@ def test_run_setup_without_conflicts_is_quiet_and_uninstall_skips_the_check(tmp_
     home = tmp_path / "home"
     err = io.StringIO()
     ctx = sc.Context(home=home, config_home=home / ".config", env={"HOME": str(home)}, which=lambda n: None,
-                     out=io.StringIO(), err=err)
+                     out=io.StringIO(), err=err, platform="linux")
     sc.run_setup(Namespace(harness=["opencode"], dry_run=True, uninstall=True, install_deps=False, ocr_lang=[]), ctx)
     assert "warning" not in err.getvalue()

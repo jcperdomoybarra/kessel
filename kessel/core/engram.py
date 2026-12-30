@@ -9,24 +9,75 @@ a silent no-op so callers can treat it as purely advisory.
 
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import unicodedata
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-DEFAULT_DB_PATH = Path.home() / ".local/share/kessel/engram.db"
 ENV_DB = "KESSEL_ENGRAM_DB"
 BUSY_TIMEOUT_MS = 1500
 EMPTY_STREAK_THRESHOLD = 2
 BOOT_EMA_ALPHA = 0.3
 
 _NON_KEY = re.compile(r"[^a-z0-9_]+")
+
+
+def _is_windows(platform: str | None = None) -> bool:
+    if platform is not None:
+        plat = str(platform).lower()
+        return plat in ("win32", "nt", "windows") or plat.startswith("win")
+    return os.name == "nt" or sys.platform.lower() in ("win32", "nt", "windows")
+
+
+def _env_value(env: Mapping[str, str] | None, key: str) -> str:
+    source = os.environ if env is None else env
+    if key in source:
+        return source.get(key) or ""
+    wanted = key.casefold()
+    for name, value in source.items():
+        if str(name).casefold() == wanted:
+            return str(value or "")
+    return ""
+
+
+def _home_dir(env: Mapping[str, str] | None) -> Path:
+    raw = _env_value(env, "USERPROFILE") or _env_value(env, "HOME")
+    if raw:
+        return Path(raw)
+    return Path.home()
+
+
+def _join_path(base: str | Path, *parts: str) -> Path:
+    text = str(base)
+    if os.name == "nt" or "\\" in text or (len(text) > 1 and text[1] == ":"):
+        return Path(ntpath.normpath(ntpath.join(text, *parts)))
+    return Path(text).joinpath(*parts)
+
+
+def default_db_path(
+    env: Mapping[str, str] | None = None, platform: str | None = None
+) -> Path:
+    """Engram database path: ``%LOCALAPPDATA%\\kessel`` on Windows, XDG-style on POSIX."""
+    override = _env_value(env, ENV_DB).strip()
+    if override and override.lower() not in ("off", "none"):
+        return Path(override).expanduser()
+    if _is_windows(platform):
+        local = _env_value(env, "LOCALAPPDATA")
+        base = local if local else str(_home_dir(env) / "AppData" / "Local")
+        return _join_path(base, "kessel", "engram.db")
+    return Path.home() / ".local/share/kessel/engram.db"
+
+
+DEFAULT_DB_PATH = default_db_path()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS app_profiles (
@@ -99,15 +150,17 @@ class EngramStore:
         db_path: str | Path | None = None,
         *,
         clock_fn: Callable[[], float] = time.time,
+        env: Mapping[str, str] | None = None,
+        platform: str | None = None,
     ) -> None:
         self._clock = clock_fn
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         if db_path is None:
-            env = os.environ.get(ENV_DB)
-            if env is not None and env.strip().lower() in ("off", "none"):
+            override = _env_value(env, ENV_DB)
+            if override is not None and override.strip().lower() in ("off", "none"):
                 return
-            db_path = env if env else DEFAULT_DB_PATH
+            db_path = default_db_path(env=env, platform=platform)
         try:
             target = str(db_path)
             if target != ":memory:":
@@ -421,3 +474,10 @@ class EngramStore:
                 conn.close()
             except sqlite3.Error:
                 pass
+
+    def __del__(self) -> None:
+        # Windows cannot unlink a SQLite file while a handle is still open; release it on garbage collection.
+        try:
+            self.close()
+        except Exception:
+            pass

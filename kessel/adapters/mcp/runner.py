@@ -39,8 +39,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
+from kessel.adapters.mcp import launch as launch_mod
 from kessel.adapters.mcp.launch import (find_secret_prompt, is_secret_prompt, normalize_app_key, opened_since,
-                                        prompt_note, prompt_only_message, resolve_launch_command, spawn_detached)
+                                        prompt_note, prompt_only_message, resolve_launch_command, spawn_detached,
+                                        windows_alias_match)
 from kessel.core import cdp as cdp_mod
 from kessel.core import textmatch
 from kessel.core.engine import APP_UNRESPONSIVE, KesselEngine
@@ -81,6 +83,13 @@ CLOSE_PROMPT_DESTRUCTIVE = frozenset({
     "save", "discard", "don't save", "do not save", "close without saving", "quit", "guardar", "descartar",
     "no guardar", "cerrar sin guardar"})
 CLOSE_PROMPT_SAFE = frozenset({"cancel", "keep editing", "cancelar", "seguir editando", "exit", "salir"})
+
+
+def _offers_discard(labels: list[str]) -> bool:
+    """Before a close was even asked for, only a discard-type button proves an unsaved-changes prompt:
+    a settings window's plain Save/Cancel pair must still close."""
+    keys = {re.sub(r"[_&…]|\.{3}", "", label.replace("’", "'")).strip().lower() for label in labels}
+    return bool(keys & (CLOSE_PROMPT_DESTRUCTIVE - {"save", "guardar", "quit"}))
 
 
 def _close_prompt_buttons(elements: list[Element]) -> list[str]:
@@ -406,6 +415,23 @@ def _match_app_window(windows: list[Window], query: str, *, allow_title_substrin
     """Same policy as ``kessel_launch``: app class/id first, never a window that merely mentions it."""
     q_low, q_norm = (query or "").strip().casefold(), normalize_app_key(query)
     if not q_norm:
+        return None
+    if launch_mod._is_windows():
+        if launch_mod._alias_group(query):
+            preds = [
+                lambda w: w.app.casefold() == q_low,
+                lambda w: normalize_app_key(w.app) == q_norm,
+                lambda w: windows_alias_match(query, w.app) or windows_alias_match(query, w.title),
+            ]
+        else:
+            preds = [lambda w: w.app.casefold() == q_low, lambda w: normalize_app_key(w.app) == q_norm,
+                     lambda w: q_norm in normalize_app_key(w.app), lambda w: normalize_app_key(w.title) == q_norm]
+            if allow_title_substring:
+                preds.append(lambda w: q_norm in normalize_app_key(w.title))
+        for pred in preds:
+            matches = [w for w in windows if pred(w)]
+            if matches:
+                return next((w for w in matches if w.on_screen), matches[0])
         return None
     preds = [lambda w: w.app.casefold() == q_low, lambda w: normalize_app_key(w.app) == q_norm,
              lambda w: q_norm in normalize_app_key(w.app), lambda w: normalize_app_key(w.title) == q_norm]
@@ -1773,6 +1799,21 @@ class MtpRunner:
         win = self.engine.resolve_window(query)
         if win is None:
             raise StepError("window_not_found", f"No window matches '{query}'.")
+        # An in-window close prompt already showing (e.g. Win11 Notepad's tab prompt) must be answered
+        # before the window is asked to close: some apps close the whole window instead of the dialog.
+        if self.engine.close_prompt_before_close and not self.engine.is_dialog(win):
+            try:
+                snap = self.engine.inspect(win.id, fallback_visual=False)
+                labels = _close_prompt_buttons(snap.elements)
+            except Exception:
+                labels = []
+            if labels and _offers_discard(labels):
+                self._bind(win)
+                self.ctx.last_snapshot = snap
+                self.ctx.snapshot_fresh = True
+                raise StepError("close_dialog_open", (
+                    f"{win.app} ({win.id}) asks in its own window before closing: {', '.join(labels)}. "
+                    "Answer it with click_text (Save/Discard is guarded by RiskGuard)."))
         self._check(self.engine.close_window(win.id))
         deadline = self._clock() + float(a["wait_s"])
         while True:

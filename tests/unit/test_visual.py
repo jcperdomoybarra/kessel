@@ -4,6 +4,7 @@ import base64
 import contextlib
 import io
 import json
+import sys
 import unittest
 from unittest import mock
 
@@ -335,6 +336,7 @@ class ActionTests(unittest.TestCase):
         self.assertTrue(FakePointer.instances[0].closed)
 
 
+@unittest.skipIf(sys.platform == "win32", "Linux-only: /dev/uinput virtual pointer")
 class UinputPointerTests(unittest.TestCase):
     def test_struct_sizes(self):
         self.assertEqual(len(pack_uinput_setup()), 92)

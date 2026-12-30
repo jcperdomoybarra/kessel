@@ -6,7 +6,10 @@ so no daemon or resident virtual device is ever left behind. Pure Python, import
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no fcntl (uinput is Linux-only)
+    fcntl = None  # type: ignore[assignment]
 import os
 import struct
 import time

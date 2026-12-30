@@ -161,7 +161,7 @@ With an installed package: `"command": ["kessel", "serve-mcp"]`.
 
 ## 6. Claude Desktop
 
-Linux: `~/.config/Claude/claude_desktop_config.json`. Windows (preview): `%APPDATA%\Claude\claude_desktop_config.json`.
+Linux: `~/.config/Claude/claude_desktop_config.json`. Windows (experimental): `%APPDATA%\Claude\claude_desktop_config.json`.
 
 ```json
 {
@@ -233,6 +233,6 @@ Voice control (Superwhisper → agent → desktop) is dominated by model round-t
 
 ---
 
-## 11. Windows Readiness (v2 Preview)
+## 11. Windows 11 (Experimental)
 
-Windows is not supported yet. The planned `windows_uia` driver (v2) plugs into the same core. Because `kessel serve-mcp` and the portable `SKILL.md` do not depend on Hermes, Kessel will then run on Windows PCs directly from Antigravity, Claude Code, Codex CLI, OpenCode or Claude Desktop. The only change in the harness config is pointing `command` at `python` or `py` (for example `py -m kessel.cli.main serve-mcp`).
+Windows 11 support is **experimental** (manual install from a clone; see the README). The `windows_uia` driver plugs into the same core, so `kessel serve-mcp` and the portable `SKILL.md` work on Windows PCs directly from Antigravity, Claude Code, Codex CLI, OpenCode or Claude Desktop. `kessel setup` wires detected harnesses using the venv's `Scripts\kessel.exe` command (for example `.venv\Scripts\kessel.exe serve-mcp`) and writes configs under `%USERPROFILE%` (OpenCode under `~/.config/opencode`).

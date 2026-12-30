@@ -5,7 +5,7 @@ Stdlib + ``kessel.core`` only, so the child runs under any interpreter (no ``gi`
 
 from __future__ import annotations
 
-from kessel.core.types import ActionResult, Element, Rect, Snapshot, Window
+from kessel.core.types import ActionResult, DoctorCheck, Element, Rect, Snapshot, Window
 from tests.unit.test_core import MockDriver
 
 WINDOW_ID = "0x55a3c2d1e0f0"
@@ -124,3 +124,22 @@ class FocusLossMockDriver(StdioMockDriver):
 def make_focus_loss_driver() -> FocusLossMockDriver:
     base = make_driver()
     return FocusLossMockDriver(base.elements, base.windows)
+
+
+class UnicodeMockDriver(StdioMockDriver):
+    """Echoes typed/filled text (including non-ASCII) so encoding round-trips can be asserted."""
+
+    def doctor(self):
+        return [DoctorCheck("unicode", True, "listo ñ € →")]
+
+    def type_text(self, text, *, delivery_mode="background"):
+        res = super().type_text(text, delivery_mode=delivery_mode)
+        res.readback = text
+        res.message = f"typed: {text}"
+        res.data = {"typed": text, "codepoints": [ord(c) for c in text]}
+        return res
+
+
+def make_unicode_driver() -> UnicodeMockDriver:
+    base = make_driver()
+    return UnicodeMockDriver(base.elements, base.windows)

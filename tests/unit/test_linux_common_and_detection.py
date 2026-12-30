@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import struct
+import sys
 import unittest
 import zlib
 from unittest import mock
@@ -113,6 +114,7 @@ class EncodeRgbPngTests(unittest.TestCase):
             encode_rgb_png(0, 2, b"")
 
 
+@unittest.skipIf(sys.platform == "win32", "Linux-only: /dev/uinput virtual pointer")
 class UinputAbsPointerTests(unittest.TestCase):
     def test_abs_setup_struct(self):
         data = pack_uinput_abs_setup(1)
@@ -171,6 +173,7 @@ class UinputAbsPointerTests(unittest.TestCase):
             self.assertEqual(fake.closed, [11])
 
 
+@unittest.skipIf(sys.platform == "win32", "Linux-only: /dev/uinput virtual keyboard")
 class UinputKeyboardTests(unittest.TestCase):
     def test_parse_valid_combos(self):
         self.assertEqual(parse_uinput_combo("ctrl+shift+s"), ([29, 42], 31))
@@ -213,6 +216,7 @@ class UinputKeyboardTests(unittest.TestCase):
 
 
 class DetectDriverTests(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "Linux-only: X11/Wayland/desktop env detection matrix")
     def test_matrix(self):
         cases = {
             "kessel_driver alias": ({"KESSEL_DRIVER": "XFCE", "XDG_SESSION_TYPE": "wayland"}, "x11_atspi"),
@@ -251,7 +255,7 @@ class DetectDriverTests(unittest.TestCase):
 
     def test_invalid_kessel_driver(self):
         with self.assertRaises(ValueError):
-            detect_driver_name({"KESSEL_DRIVER": "windows"})
+            detect_driver_name({"KESSEL_DRIVER": "not-a-driver"})
 
     def test_defaults_to_os_environ(self):
         with mock.patch.dict("os.environ", {"KESSEL_DRIVER": "mutter"}, clear=True):
@@ -279,8 +283,9 @@ class MakeAndLoadDriverTests(unittest.TestCase):
 
     def test_make_driver_unknown_name(self):
         with self.assertRaises(ValueError):
-            make_driver("windows")
+            make_driver("not-a-driver")
 
+    @unittest.skipIf(sys.platform == "win32", "Linux-only: Hyprland session autodetection")
     def test_make_driver_autodetect(self):
         driver = make_driver(env={"HYPRLAND_INSTANCE_SIGNATURE": "abc", "WAYLAND_DISPLAY": "w"})
         self.assertEqual(driver.name, "hyprland_atspi")

@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+import sys
 import threading
 import time
 import unittest
@@ -136,6 +137,7 @@ class App:
         self.server.request(APP_CLIPBOARD_WINDOW, self.reads[i], answered)
 
 
+@unittest.skipIf(sys.platform == "win32", "Linux-only: X11 clipboard paste")
 class PasteTests(unittest.TestCase):
     def setUp(self):
         self.server = FakeServer()

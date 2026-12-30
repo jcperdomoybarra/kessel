@@ -90,7 +90,7 @@ def run(
         )
     except (OSError, subprocess.SubprocessError):
         return None, ""
-    return r.returncode, (r.stdout.decode(errors="replace") if capture and r.stdout else "")
+    return r.returncode, (r.stdout.decode("utf-8", errors="replace") if capture and r.stdout else "")
 
 
 def run_binary(args: list[str], *, timeout: float = 8.0) -> bytes | None:

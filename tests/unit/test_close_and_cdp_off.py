@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from kessel.adapters.mcp.runner import _close_prompt_buttons, _offers_discard
 from kessel.adapters.omarchy import install
 from kessel.cli.main import main
 from kessel.core import cdp as cdp_mod
@@ -206,7 +207,8 @@ class CloseCdpBrowserTests(unittest.TestCase):
         out = close_cdp_browser(self.cfg, timeout=0.2, proc_root=self.proc, kill=lambda p, s: sent.append(s))
         self.assertEqual((out["ok"], out["closed"], out["remaining"]), (False, False, [90]))
         self.assertEqual(sent, [signal.SIGTERM])
-        self.assertNotIn(signal.SIGKILL, sent)
+        if hasattr(signal, "SIGKILL"):
+            self.assertNotIn(signal.SIGKILL, sent)
 
     def test_personal_profile_and_non_loopback_config_are_refused_before_any_scan(self):
         personal = Path.home() / ".config" / "BraveSoftware" / "Brave-Browser"
@@ -413,6 +415,48 @@ class CloseOpTests(unittest.TestCase):
         out = runner.run([CLICK_DISCARD])
         self.assertTrue(out["ok"], out)
         self.assertNotIn(DIALOG, [w.id for w in driver.windows])
+
+    def test_existing_in_window_prompt_is_detected_before_closing_the_window(self):
+        # Win11 Notepad: the save prompt lives inside the window, and WM_CLOSE would close the whole window.
+        buttons = [Element(0, "button", "No guardar"), Element(1, "button", "Cancelar")]
+        driver = NativeCloseDriver(closes=True, elements=buttons)
+        driver.reports_modal = True  # models WindowsUiaDriver, which reports modality
+        driver.close_prompt_before_close = True  # models WindowsUiaDriver's pre-close prompt check
+        runner = runner_for(driver)
+        out = runner.run([FOCUS, {"op": "close", "wait_s": 0.5}])
+        self.assertEqual(out["error_code"], "close_dialog_open", out)
+        self.assertIn(T3_ID, [w.id for w in driver.windows])
+        self.assertEqual([c for c in driver.calls if c[0] == "close_window"], [])
+        self.assertIn("No guardar", out["steps"][1]["message"])
+
+    def test_non_windows_modal_reporter_closes_without_the_pre_inspect(self):
+        # X11/Hyprland also report modality; the in-window pre-inspect is Windows-only.
+        buttons = [Element(0, "button", "No guardar"), Element(1, "button", "Cancelar")]
+        driver = NativeCloseDriver(closes=True, elements=buttons)
+        driver.reports_modal = True
+        runner = runner_for(driver)
+        out = runner.run([FOCUS, {"op": "close", "wait_s": 0.5}])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual([c for c in driver.calls if c[0] == "close_window"], [("close_window", T3_ID)])
+        self.assertEqual([c for c in driver.calls if c[0] == "inspect"], [])
+
+    def test_windows_settings_window_with_save_cancel_buttons_still_closes(self):
+        # Ordinary Save/Cancel buttons are not an unsaved-changes prompt: a discard-type button is required.
+        buttons = [Element(0, "button", "Save"), Element(1, "button", "Cancel")]
+        driver = NativeCloseDriver(closes=True, elements=buttons)
+        driver.reports_modal = True
+        driver.close_prompt_before_close = True  # models WindowsUiaDriver's pre-inspect capability
+        runner = runner_for(driver)
+        out = runner.run([FOCUS, {"op": "close", "wait_s": 0.5}])
+        self.assertTrue(out["ok"], out)
+        self.assertEqual([c for c in driver.calls if c[0] == "close_window"], [("close_window", T3_ID)])
+
+    def test_before_closing_only_a_discard_type_button_proves_a_prompt(self):
+        self.assertFalse(_offers_discard(["Save", "Cancel"]))
+        self.assertTrue(_offers_discard(["No guardar", "Cancelar"]))
+        # After the close was asked for, the shared detection is unchanged (Quit/Cancel still counts).
+        self.assertEqual(_close_prompt_buttons([Element(0, "button", "Quit"), Element(1, "button", "Cancel")]),
+                         ["Quit", "Cancel"])
 
     def test_in_window_close_prompt_raises_close_dialog_open_and_binds_window_and_snapshot(self):
         buttons = [Element(i, "button", label) for i, label in enumerate(("Cancel", "Discard", "Save"))]

@@ -26,7 +26,8 @@ class Home:
         self.unwired = 0
         self.ctx = setup_cmd.Context(
             home=self.home, config_home=self.home / ".config", env={"HOME": str(self.home)},
-            input_fn=lambda p: (self.prompts.append(p), answer)[1], is_tty=lambda: tty, out=self.out, err=self.err)
+            input_fn=lambda p: (self.prompts.append(p), answer)[1], is_tty=lambda: tty, out=self.out, err=self.err,
+            platform="linux")
         monkeypatch.setattr(uninstall_cmd, "_unwire", lambda ctx: setattr(self, "unwired", self.unwired + 1))
         for d in (self.venv / "bin", self.bin, self.config):
             d.mkdir(parents=True)

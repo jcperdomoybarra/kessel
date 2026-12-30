@@ -827,6 +827,50 @@ class SubprocessTests(unittest.TestCase):
         self.assertIn("debug noise from inspect", err)
         self.assertNotIn("debug noise", out)
 
+    def test_utf8_stdio_roundtrip_with_cp1252_locale(self):
+        env = _child_env()
+        env["PYTHONUTF8"] = "0"
+        env["PYTHONIOENCODING"] = "cp1252"
+        cmd = [sys.executable, "-m", "kessel.cli.main", "serve-mcp", "--driver",
+               "tests.unit.stdio_mock:make_unicode_driver"]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=env, cwd=REPO)
+
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                with contextlib.suppress(OSError):
+                    stream.close()
+
+        self.addCleanup(cleanup)
+        text = "Kessel ñ € →"
+        raw = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "kessel_type", "arguments": {"text": text, "delivery_mode": "foreground"}}}
+        escaped = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": "kessel_type", "arguments": {"text": text, "delivery_mode": "foreground"}}}
+        requests = [raw, escaped, {"jsonrpc": "2.0", "id": 3, "method": "ping"}]
+        proc.stdin.write((
+            json.dumps(raw, ensure_ascii=False) + "\n"
+            + json.dumps(escaped, ensure_ascii=True) + "\n"
+            + json.dumps(requests[2]) + "\n"
+        ).encode("utf-8"))
+        proc.stdin.close()
+        out = proc.stdout.read().decode("utf-8")
+        err = proc.stderr.read().decode("utf-8", "replace")
+        proc.wait(timeout=10)
+        self.assertEqual(proc.returncode, 0, err)
+        lines = out.splitlines()
+        self.assertEqual([json.loads(line)["id"] for line in lines], [1, 2, 3], out)
+        for line in lines[:2]:
+            result = json.loads(line)["result"]
+            body = json.loads(result["content"][0]["text"])
+            self.assertTrue(body["ok"], body)
+            self.assertEqual(body["readback"], text)
+            self.assertEqual(body["data"]["codepoints"], [ord(c) for c in text])
+            self.assertIn(text, body["message"])
+
     def test_tools_allowlist_flag_trims_exposed_tools(self):
         proc = self.spawn("--tools", "kessel_run,kessel_windows,kessel_media,kessel_doctor")
         requests = [

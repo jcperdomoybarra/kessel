@@ -94,7 +94,8 @@ class MprisClient:
     def _busctl(self, *args: str) -> str | None:
         try:
             r = subprocess.run(
-                ["busctl", "--user", *args], capture_output=True, text=True, timeout=self.timeout
+                ["busctl", "--user", *args], capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=self.timeout
             )
         except (OSError, subprocess.SubprocessError):
             return None

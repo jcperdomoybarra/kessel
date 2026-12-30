@@ -19,6 +19,7 @@ class OSDriver(ABC):
 
     name: str = "abstract"
     reports_modal: bool = False  # True when list_windows fills Window.modal / Window.transient_for
+    close_prompt_before_close: bool = False  # True when close inspects for an in-window save prompt first
 
     @abstractmethod
     def doctor(self) -> list[DoctorCheck]: ...

@@ -244,7 +244,7 @@ def _cmd_doctor(engine: KesselEngine, args) -> int:
     if args.json:
         _emit_json({"ok": ok, "checks": [c.to_dict() for c in checks]})
     else:
-        from kessel.drivers.linux_common.doctor import format_doctor
+        from kessel.common.doctor import format_doctor
 
         print(format_doctor(checks))
     return EXIT_OK if ok else EXIT_ERROR
@@ -471,6 +471,9 @@ def _default_engine(driver_spec: str | None = None) -> KesselEngine:
 
 
 def main(argv: list[str] | None = None, *, engine: KesselEngine | None = None) -> int:
+    from kessel.cli.stdio_server import configure_utf8_stdio
+
+    configure_utf8_stdio()
     argv = sys.argv[1:] if argv is None else argv
     try:
         args = build_parser().parse_args(argv)

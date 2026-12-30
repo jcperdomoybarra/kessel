@@ -10,6 +10,7 @@ import json
 import os
 import socket
 import stat
+import tempfile
 from typing import Any, Mapping
 
 ENV_ANNOTATE_SOCKET = "KESSEL_ANNOTATE_SOCKET"
@@ -56,7 +57,9 @@ def resolve_annotate_socket(env: Mapping[str, str] | None = None) -> str:
     explicit = environ.get(ENV_ANNOTATE_SOCKET)
     if explicit:
         return explicit
-    runtime_dir = environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    runtime_dir = environ.get("XDG_RUNTIME_DIR")
+    if not runtime_dir:
+        runtime_dir = f"/run/user/{os.getuid()}" if hasattr(os, "getuid") else tempfile.gettempdir()
     return f"{runtime_dir}/talaria/pizarra.sock"
 
 

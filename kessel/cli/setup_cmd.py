@@ -51,6 +51,27 @@ MARK_END = "# <<< kessel <<<"
 
 EXIT_OK, EXIT_ERROR = 0, 1
 
+WINDOWS_TESSERACT_WINGET = "winget install UB-Mannheim.TesseractOCR"
+WINDOWS_VCREDIST_WINGET = "winget install Microsoft.VCRedist.2015+.x64"
+WINDOWS_PIP_EXTRA = 'pip install -e ".[windows]"'
+TESSDATA_FAST_URL = "https://github.com/tesseract-ocr/tessdata_fast/raw/main/{lang}.traineddata"
+
+
+def is_windows(platform: str | None = None) -> bool:
+    plat = str(sys.platform if platform is None else platform).lower()
+    return plat in ("win32", "nt", "windows") or plat.startswith("win")
+
+
+def env_value(env: dict[str, str], key: str) -> str:
+    """Case-insensitive environment lookup (Windows keys such as ``ProgramFiles`` vary in case)."""
+    if key in env:
+        return str(env.get(key) or "")
+    wanted = key.casefold()
+    for name, value in env.items():
+        if str(name).casefold() == wanted:
+            return str(value or "")
+    return ""
+
 
 class SetupError(Exception):
     """A precondition failed for one harness; its files are left untouched."""
@@ -67,13 +88,19 @@ class Context:
     is_tty: Callable[[], bool] = lambda: sys.stdin.isatty() and sys.stdout.isatty()
     out: TextIO = field(default_factory=lambda: sys.stdout)
     err: TextIO = field(default_factory=lambda: sys.stderr)
+    platform: str = field(default_factory=lambda: sys.platform)
+    executable: Path = field(default_factory=lambda: Path(sys.executable))
 
     @classmethod
     def from_env(cls) -> Context:
         env = dict(os.environ)
-        home = Path(env.get("HOME") or Path.home())
+        if is_windows(sys.platform):
+            home = Path(env_value(env, "USERPROFILE") or env_value(env, "HOME") or Path.home())
+        else:
+            home = Path(env.get("HOME") or Path.home())
         xdg = env.get("XDG_CONFIG_HOME")
-        return cls(home=home, config_home=Path(xdg) if xdg else home / ".config", env=env)
+        return cls(home=home, config_home=Path(xdg) if xdg else home / ".config", env=env,
+                   platform=sys.platform, executable=Path(sys.executable))
 
     def say(self, text: str = "") -> None:
         print(text, file=self.out)
@@ -199,7 +226,9 @@ def _block_re() -> re.Pattern[str]:
     return re.compile(rf"^[ \t]*{re.escape(MARK_BEGIN)}\n.*?^[ \t]*{re.escape(MARK_END)}\n?", re.S | re.M)
 
 
-def edit_toml(path: Path, text: str | None, *, uninstall: bool) -> str | None:
+def edit_toml(path: Path, text: str | None, *, uninstall: bool,
+              command: Sequence[str] = SERVER_COMMAND) -> str | None:
+    cmd = list(command)
     text = text or ""
     if text.strip():
         try:
@@ -214,8 +243,8 @@ def edit_toml(path: Path, text: str | None, *, uninstall: bool) -> str | None:
             return None
         rest = _block_re().sub("", text, count=1).rstrip("\n")
         return rest + "\n" if rest.strip() else ""
-    block = (f"{MARK_BEGIN}\n[mcp_servers.{SERVER_NAME}]\ncommand = {json.dumps(SERVER_COMMAND[0])}\n"
-             f"args = {json.dumps(SERVER_COMMAND[1:])}\n{MARK_END}\n")
+    block = (f"{MARK_BEGIN}\n[mcp_servers.{SERVER_NAME}]\ncommand = {json.dumps(cmd[0])}\n"
+             f"args = {json.dumps(cmd[1:])}\n{MARK_END}\n")
     if managed:
         return None if managed.group(0) == block else _block_re().sub(lambda _m: block, text, count=1)
     servers = data.get("mcp_servers")
@@ -244,7 +273,10 @@ def _yaml_section(lines: list[str]) -> tuple[int, int] | None:
     return None
 
 
-def edit_yaml(path: Path, text: str | None, *, uninstall: bool) -> str | None:
+def edit_yaml(path: Path, text: str | None, *, uninstall: bool,
+              command: Sequence[str] = SERVER_COMMAND) -> str | None:
+    cmd = list(command)
+    cmd_scalar = cmd[0] if cmd[0] == SERVER_COMMAND[0] else json.dumps(cmd[0])
     text = text or ""
     managed = _block_re().search(text)
     if uninstall:
@@ -260,8 +292,8 @@ def edit_yaml(path: Path, text: str | None, *, uninstall: bool) -> str | None:
             if ln.strip() and not ln.lstrip().startswith("#"):
                 indent = ln[:len(ln) - len(ln.lstrip())] or "  "
                 break
-    block = (f"{indent}{MARK_BEGIN}\n{indent}{SERVER_NAME}:\n{indent}  command: {SERVER_COMMAND[0]}\n"
-             f"{indent}  args: [{', '.join(json.dumps(a) for a in SERVER_COMMAND[1:])}]\n{indent}{MARK_END}\n")
+    block = (f"{indent}{MARK_BEGIN}\n{indent}{SERVER_NAME}:\n{indent}  command: {cmd_scalar}\n"
+             f"{indent}  args: [{', '.join(json.dumps(a) for a in cmd[1:])}]\n{indent}{MARK_END}\n")
     if managed:
         return None if managed.group(0) == block else _block_re().sub(lambda _m: block, text, count=1)
     if section:
@@ -289,10 +321,35 @@ class Harness:
     skills: Path
 
 
+def server_command(ctx: Context) -> list[str]:
+    """The command harnesses run: the venv ``Scripts\\kessel.exe`` on Windows, ``kessel`` elsewhere."""
+    if is_windows(ctx.platform):
+        return [str(Path(ctx.executable).parent / "kessel.exe"), *SERVER_COMMAND[1:]]
+    return list(SERVER_COMMAND)
+
+
 def harness_table(ctx: Context) -> dict[str, Harness]:
     home, cfg, env = ctx.home, ctx.config_home, ctx.env
-    codex = Path(env["CODEX_HOME"]) if env.get("CODEX_HOME") else home / ".codex"
-    hermes = Path(env["HERMES_HOME"]) if env.get("HERMES_HOME") else home / ".hermes"
+    codex = Path(env_value(env, "CODEX_HOME")) if env_value(env, "CODEX_HOME") else home / ".codex"
+    hermes = Path(env_value(env, "HERMES_HOME")) if env_value(env, "HERMES_HOME") else home / ".hermes"
+    if is_windows(ctx.platform):
+        # Verified on Windows 11: OpenCode keeps config in ~/.config/opencode (`opencode debug paths`),
+        # Claude Code in %USERPROFILE%\.claude + \.claude.json (or %CLAUDE_CONFIG_DIR%), Codex in
+        # ~/.codex, Antigravity in ~/.gemini/config and Hermes in ~/.hermes.
+        custom_claude = env_value(env, "CLAUDE_CONFIG_DIR")
+        claude_dir = Path(custom_claude) if custom_claude else home / ".claude"
+        claude_cfg = claude_dir / ".claude.json" if custom_claude else home / ".claude.json"
+        opencode = cfg / "opencode"  # XDG_CONFIG_HOME if set, else ~/.config/opencode (verified on Windows)
+        gemini = home / ".gemini"
+        return {
+            "claude": Harness("claude", "claude", claude_dir, claude_cfg, claude_dir / "skills"),
+            "opencode": Harness("opencode", "opencode", opencode, opencode / "opencode.json",
+                                opencode / "skills"),
+            "codex": Harness("codex", "codex", codex, codex / "config.toml", codex / "skills"),
+            "antigravity": Harness("antigravity", "antigravity", gemini, gemini / "config" / "mcp_config.json",
+                                   gemini / "config" / "skills"),
+            "hermes": Harness("hermes", "hermes", hermes, hermes / "config.yaml", hermes / "skills"),
+        }
     return {
         "claude": Harness("claude", "claude", home / ".claude", home / ".claude.json", home / ".claude" / "skills"),
         "opencode": Harness("opencode", "opencode", cfg / "opencode", cfg / "opencode" / "opencode.json",
@@ -331,25 +388,26 @@ def plan_skill(h: Harness, skill: bytes, *, uninstall: bool) -> list[Change]:
     return [Change(dest, skill, "update the Kessel skill" if dest.exists() else "install the Kessel skill")]
 
 
-def plan_mcp(h: Harness, *, uninstall: bool) -> list[Change]:
+def plan_mcp(h: Harness, *, uninstall: bool, command: Sequence[str] = SERVER_COMMAND) -> list[Change]:
+    cmd = list(command)
     path = h.config
     mode = 0o600
     if h.name == "opencode" and not path.exists() and path.with_suffix(".jsonc").exists():
         raise SetupError(f"{path.with_suffix('.jsonc')} has comments; add Kessel to it by hand")
     text = _read(path)
     if h.name == "claude":
-        new = edit_json(path, text, "mcpServers", {"type": "stdio", "command": SERVER_COMMAND[0],
-                                                    "args": SERVER_COMMAND[1:], "env": {}}, uninstall=uninstall)
+        new = edit_json(path, text, "mcpServers", {"type": "stdio", "command": cmd[0],
+                                                    "args": cmd[1:], "env": {}}, uninstall=uninstall)
     elif h.name == "antigravity":
-        new = edit_json(path, text, "mcpServers", {"command": SERVER_COMMAND[0], "args": SERVER_COMMAND[1:]},
+        new = edit_json(path, text, "mcpServers", {"command": cmd[0], "args": cmd[1:]},
                         uninstall=uninstall)
     elif h.name == "opencode":
-        new = edit_json(path, text, "mcp", {"type": "local", "command": list(SERVER_COMMAND), "enabled": True},
+        new = edit_json(path, text, "mcp", {"type": "local", "command": cmd, "enabled": True},
                         uninstall=uninstall, defaults={"$schema": "https://opencode.ai/config.json"})
     elif h.name == "codex":
-        new = edit_toml(path, text, uninstall=uninstall)
+        new = edit_toml(path, text, uninstall=uninstall, command=cmd)
     else:
-        new = edit_yaml(path, text, uninstall=uninstall)
+        new = edit_yaml(path, text, uninstall=uninstall, command=cmd)
     if new is None or new == text:
         return []
     verb = "remove" if uninstall else ("update" if text else "create")
@@ -366,8 +424,10 @@ def plan_stale_cache(h: Harness) -> list[Change]:
     return [Change(cache, None, "remove the stale MCP schema cache", backup=False)]
 
 
-def plan_harness(h: Harness, skill: bytes, *, uninstall: bool) -> list[Change]:
-    return plan_mcp(h, uninstall=uninstall) + plan_skill(h, skill, uninstall=uninstall) + plan_stale_cache(h)
+def plan_harness(h: Harness, skill: bytes, *, uninstall: bool,
+                 command: Sequence[str] = SERVER_COMMAND) -> list[Change]:
+    return (plan_mcp(h, uninstall=uninstall, command=command) + plan_skill(h, skill, uninstall=uninstall)
+            + plan_stale_cache(h))
 
 
 # ---------------------------------------------------------------------------
@@ -472,13 +532,43 @@ def missing_packages(ctx: Context, packages: Sequence[str]) -> list[str]:
     """``omarchy-pkg-missing`` exits 0 when any named package is missing, so ask one at a time."""
     missing = []
     for pkg in packages:
-        res = ctx.run(["omarchy-pkg-missing", pkg], capture_output=True, text=True, check=False)
+        res = ctx.run(["omarchy-pkg-missing", pkg], capture_output=True, text=True,
+                      encoding="utf-8", errors="replace", check=False)
         if res.returncode == 0:
             missing.append(pkg)
     return missing
 
 
+def windows_dependency_hints(env: dict[str, str], extra_langs: Sequence[str]) -> list[str]:
+    detected = detect_ocr_lang(env)
+    langs = list(dict.fromkeys(([detected] if detected else []) + list(extra_langs)))
+    langs = [lang for lang in langs if lang != "eng"]
+    if "spa" not in langs:
+        langs.append("spa")  # winget's UB-Mannheim package never ships spa.traineddata
+    program_files = env_value(env, "PROGRAMFILES") or r"C:\Program Files"
+    tessdata = program_files.rstrip("\\/") + r"\Tesseract-OCR\tessdata"
+    lines = [
+        "Windows dependencies (not installed automatically):",
+        f"  Python extra: {WINDOWS_PIP_EXTRA}  (comtypes, Pillow, numpy, rapidocr-onnxruntime)",
+        f"  Tesseract OCR: {WINDOWS_TESSERACT_WINGET}",
+        f"  RapidOCR (rapidocr-onnxruntime) needs the Microsoft VC++ x64 redistributable: {WINDOWS_VCREDIST_WINGET}",
+        "  Tesseract extra language data is not installed by winget's UB-Mannheim package; "
+        "download the tessdata_fast file into the tessdata folder:",
+    ]
+    for lang in langs:
+        lines.append(f"    {tessdata}\\{lang}.traineddata <- {TESSDATA_FAST_URL.format(lang=lang)}")
+    return lines
+
+
+def handle_deps_windows(ctx: Context, extra_langs: Sequence[str]) -> int:
+    for line in windows_dependency_hints(ctx.env, extra_langs):
+        ctx.say(line)
+    return EXIT_OK
+
+
 def handle_deps(ctx: Context, extra_langs: Sequence[str], *, dry_run: bool, install: bool) -> int:
+    if is_windows(ctx.platform):
+        return handle_deps_windows(ctx, extra_langs)
     if not is_omarchy(ctx):
         return EXIT_OK
     packages = wanted_packages(ctx.env, extra_langs)
@@ -515,14 +605,19 @@ def handle_deps(ctx: Context, extra_langs: Sequence[str], *, dry_run: bool, inst
 
 
 def add_arguments(p) -> None:
+    install_help = ("print the Windows dependency hints (winget/pip); nothing is installed automatically"
+                    if is_windows() else
+                    "on Omarchy, run `omarchy pkg add` for the missing packages without asking")
+    lang_help = ("extra Tesseract language code, e.g. spa (repeatable)"
+                 if is_windows() else
+                 "extra tesseract-data-<ISO3> package (repeatable; $LANG is autodetected)")
     p.add_argument("--harness", action="append", choices=HARNESSES, metavar="NAME",
                    help=f"harness to wire, repeatable ({', '.join(HARNESSES)}); default: every detected one")
     p.add_argument("--dry-run", action="store_true", help="print the planned changes, change nothing")
     p.add_argument("--uninstall", action="store_true", help="remove only Kessel's MCP entry and skill")
-    p.add_argument("--install-deps", action="store_true",
-                   help="on Omarchy, run `omarchy pkg add` for the missing packages without asking")
-    p.add_argument("--ocr-lang", action="append", default=[], metavar="ISO3",
-                   help="extra tesseract-data-<ISO3> package (repeatable; $LANG is autodetected)")
+    p.add_argument("--install-deps", action="store_true", help=install_help)
+    p.add_argument("--ocr-lang", action="append", default=[], metavar="ISO3", help=lang_help)
+    p.add_argument("--no-deps", action="store_true", help="skip the system dependency check and hints")
 
 
 def run_setup(args, ctx: Context | None = None) -> int:
@@ -542,6 +637,7 @@ def run_setup(args, ctx: Context | None = None) -> int:
     if as_json:  # the stream ``ctx.out`` (stdout) carries the JSON document only
         ctx = replace(ctx, out=ctx.err)
     table = harness_table(ctx)
+    command = server_command(ctx)
     names = list(dict.fromkeys(args.harness)) if args.harness else detect_harnesses(ctx)
     prefix = "[dry-run] " if args.dry_run else ""
     status = EXIT_OK
@@ -559,7 +655,7 @@ def run_setup(args, ctx: Context | None = None) -> int:
                 conflicts[name] = found
                 print(competing_warning(name, found), file=ctx.err)
         try:
-            changes = plan_harness(h, skill, uninstall=args.uninstall)
+            changes = plan_harness(h, skill, uninstall=args.uninstall, command=command)
         except SetupError as exc:
             print(f"{name}: error: {exc}", file=ctx.err)
             status = EXIT_ERROR
@@ -580,7 +676,7 @@ def run_setup(args, ctx: Context | None = None) -> int:
             if backup:
                 ctx.say(f"  backup: {backup}")
 
-    if not args.uninstall:
+    if not args.uninstall and not getattr(args, "no_deps", False):
         status = max(status, handle_deps(ctx, args.ocr_lang, dry_run=args.dry_run, install=args.install_deps))
     if args.dry_run:
         ctx.say("Dry run: nothing was changed.")

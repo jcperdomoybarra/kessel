@@ -46,7 +46,7 @@ class _Child:
     def __init__(self, argv: list[str], key: tuple[str, ...]) -> None:
         self.key = key
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                                     encoding="utf-8")
+                                     encoding="utf-8", errors="replace")
 
     def alive(self) -> bool:
         return self.proc.poll() is None

@@ -492,6 +492,17 @@ class OpenUrlTests(unittest.TestCase):
                 mock.patch.object(CdpClient, "_cfg", return_value=CdpConfig(enabled=False, browser="chromium")):
             self.assertEqual(MtpRunner._fallback_browser(cdp), "chromium")
 
+    def test_cold_launch_refusal_reaches_agent_as_launch_failed(self):
+        cdp = self._cdp(targets=[])
+        runner, _ = make_runner(cdp)
+        failed = {"ok": False, "code": "spawn_failed",
+                  "message": "Refusing to launch browser through cmd.exe: metacharacter '&'."}
+        with mock.patch.object(cdp_mod, "launch_cdp_browser", return_value=failed):
+            out = runner.run([{"op": "open_url", "url": self.URL}])
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error_code"], "launch_failed")
+        self.assertIn("metacharacter", out["steps"][0]["message"])
+
     def test_wait_settled_uses_open_url_tab_when_titles_lag(self):
         targets = [{"id": "T1", "title": "printables.com/search"}, {"id": "T2", "title": "Unrelated tab"}]
         cdp = self._cdp(targets=targets)
@@ -683,6 +694,21 @@ class CdpCliTests(unittest.TestCase):
         self.assertIn("browser_not_found", err)
         self.assertEqual(jcode, 1)
         self.assertFalse(json.loads(jout)["ok"])
+
+    def test_launch_refusal_message_reaches_cli_text_and_json(self):
+        failed = {"ok": False, "code": "spawn_failed",
+                  "message": "Refusing to launch browser through cmd.exe: metacharacter '&'."}
+        with mock.patch.object(cdp_mod, "launch_cdp_browser", return_value=failed):
+            code, out, err = run_cdp_cli(["cdp", "launch"])
+            jcode, jout, _ = run_cdp_cli(["cdp", "launch", "--json"])
+        self.assertEqual(code, 1)
+        self.assertIn("spawn_failed", err)
+        self.assertIn("metacharacter", err)
+        self.assertEqual(jcode, 1)
+        data = json.loads(jout)
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["launch"]["code"], "spawn_failed")
+        self.assertIn("metacharacter", data["launch"]["message"])
 
     def test_security_error_exits_1_json_and_text(self):
         bad = str(Path.home() / ".config" / "chromium")

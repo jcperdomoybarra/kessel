@@ -1,6 +1,6 @@
 # Kessel
 
-**Give your coding agent real hands on Omarchy (Hyprland) and XFCE. Computer use for any MCP harness, structured first, pixels last, zero daemon.**
+**Give your coding agent real hands on Omarchy (Hyprland), XFCE and Windows 11 (experimental). Computer use for any MCP harness, structured first, pixels last, zero daemon.**
 
 ![Status: Work in Progress](https://img.shields.io/badge/status-work%20in%20progress-yellow)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
@@ -14,7 +14,7 @@
 -->
 
 > [!NOTE]
-> **Work in Progress:** Kessel is under active development. Live-tested and supported today on **Omarchy (Hyprland)** and **Linux Mint (XFCE / X11)**. Other desktops and operating systems are in the backlog.
+> **Work in Progress:** Kessel is under active development. Live-tested and supported today on **Omarchy (Hyprland)** and **Linux Mint (XFCE / X11)**. **Windows 11** is experimental (see Platform support). Other desktops and operating systems are in the backlog.
 
 Kessel is a standalone **computer-use MCP server** (desktop and browser automation) for **Claude Code, OpenCode, Codex, Antigravity, and Hermes**. Instead of burning turns in a blind screenshot loop, it reads the accessibility tree (AT-SPI2), the browser DOM and page text (isolated CDP), and local OCR, runs whole multi-step batches locally, and exits when done (**`0 MB` idle RAM**, no daemon).
 
@@ -150,10 +150,43 @@ The driver is autodetected from the session (`KESSEL_DRIVER` or `--driver` force
 |---|---|---|
 | `hyprland_atspi` | **Hyprland (Omarchy)**, Wayland | **Tested & supported** |
 | `x11_atspi` | **XFCE / X11 (Linux Mint)** & `Xvnc + XFCE` | **Tested & supported** |
+| `windows_uia` | **Windows 11**, Win32 + UI Automation | **Experimental** |
 
 On XFCE / Linux Mint, install `python3-gi gir1.2-glib-2.0 at-spi2-core python3-pil python3-venv` and set `ACCESSIBILITY_ENABLED=1` in `~/.xprofile` or `~/.config/environment.d/91-kessel.conf`, then run the same Quick Start command (`kessel doctor` reports anything missing).
 
-**Planned (backlog):** KDE Plasma (Wayland), GNOME (Wayland), Windows (UI Automation).
+### Windows 11 (experimental)
+
+One command in PowerShell. It opens a window that follows your Windows theme and accent colour (English or Spanish), with the same choices as the Omarchy installer: Automatic or Manual, OCR languages, agents, an optional tray icon (isolated browser toggle and click highlight), a summary before anything changes, and uninstall.
+
+```powershell
+irm https://raw.githubusercontent.com/jcperdomoybarra/kessel/main/install.ps1 -OutFile $env:TEMP\kessel.ps1; powershell -ep Bypass -File $env:TEMP\kessel.ps1
+```
+
+It installs what is missing (Python, Tesseract, VC++ runtime) with `winget`; Git is not needed. Console mode: add `-Yes` (unattended) or `-DryRun`; other flags are `-Manual`, `-Harness NAME`, `-OcrLang french`, `-NoDeps`, `-Tray`, `-Uninstall`, `-Purge`, `-Ref BRANCH`.
+
+<details>
+<summary>Manual installation from a clone</summary>
+
+
+```powershell
+winget install Python.Python.3.13
+winget install Git.Git
+git clone https://github.com/jcperdomoybarra/kessel.git
+cd kessel
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -e ".[windows]"
+winget install UB-Mannheim.TesseractOCR
+winget install Microsoft.VCRedist.2015+.x64
+.venv\Scripts\kessel.exe setup
+.venv\Scripts\kessel.exe doctor
+```
+
+</details>
+
+- Manual installs only: copy `spa.traineddata` from [`tesseract-ocr/tessdata_fast`](https://github.com/tesseract-ocr/tessdata_fast/raw/main/spa.traineddata) into `C:\Program Files\Tesseract-OCR\tessdata` (the winget Tesseract package does not include it). `kessel setup` only prints these Windows dependency hints; it does not install them.
+- **Limitations:** RapidOCR lacks `ñ` and `€` (use Tesseract with `spa+eng`); elevated (Administrator) windows are not supported unless Kessel runs elevated too; no media control and no virtual desktop management. `launch` starts any program requested by name — including `cmd` or `powershell` — without confirmation, same as on Linux; when a `.cmd`/`.bat` launcher needs `cmd.exe`, arguments/paths with shell metacharacters are rejected instead of escaped.
+
+**Planned (backlog):** KDE Plasma (Wayland), GNOME (Wayland).
 
 ## Documentation
 

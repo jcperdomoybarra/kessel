@@ -11,6 +11,7 @@ from kessel.core.engine import KesselEngine, find_blocking_modal
 from kessel.core.types import Element, Window
 from kessel.drivers.hyprland_atspi.driver import HyprlandAtspiDriver
 from kessel.drivers.linux_common import atspi_focus
+from kessel.drivers.windows_uia.driver import WindowsUiaDriver
 from kessel.drivers.x11_atspi.driver import X11AtspiDriver
 from tests.unit.test_mtp_runner import SCREENS, T3_ID, OpaqueAppDriver, make_runner
 
@@ -85,6 +86,13 @@ class ModalityDataTest(unittest.TestCase):
         self.assertTrue(HyprlandAtspiDriver.reports_modal)
         self.assertTrue(X11AtspiDriver.reports_modal)
         self.assertFalse(KesselEngine(object()).reports_modal)  # a duck-typed driver without the attribute
+
+    def test_only_windows_inspects_for_an_in_window_close_prompt_before_closing(self):
+        self.assertFalse(OSDriver.close_prompt_before_close)
+        self.assertTrue(WindowsUiaDriver.close_prompt_before_close)
+        self.assertFalse(HyprlandAtspiDriver.close_prompt_before_close)
+        self.assertFalse(X11AtspiDriver.close_prompt_before_close)
+        self.assertFalse(KesselEngine(object()).close_prompt_before_close)
 
     def test_find_blocking_modal(self):
         main, other = Window("m", 1, "a", "Main"), Window("o", 2, "b", "Other")

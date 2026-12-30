@@ -10,6 +10,7 @@ import contextlib
 import time
 from typing import Any
 
+from ...common.text import INVISIBLE, norm_text, shows_written  # noqa: F401  (re-exports)
 from ...core.types import ActionResult, Element
 from .atspi import GLIB_ERRORS, ROLE_APPLICATION, ROOT, A
 
@@ -31,22 +32,6 @@ EDITABLE_ROLE_NAMES = ("entry", "text", "password text", "combo box", "spin butt
 # GtkCellAccessible lists "expand or contract" first: these are pressed by action name, never by position
 CELL_ROLE_NAMES = ("table cell", "tree item", "row header")
 CELL_PRESS_ACTIONS = ("click", "press", "activate", "open", "jump")
-INVISIBLE = dict.fromkeys(map(ord, "\u200b\ufeff\ufffc"))  # rich web editors keep these around the text
-
-
-def norm_text(text: str) -> str:
-    return " ".join(str(text).split())
-
-
-def shows_written(got: str, text: str, before: str) -> bool:
-    """Does the field show ``text`` in place of ``before``? A web field may reflow spaces or add to the text, but
-    what it held must be gone: lost keys, or a lost clear, leave it there."""
-    seen, want, old = (norm_text(str(t).translate(INVISIBLE)) for t in (got, text, before))
-    if not want:
-        return not seen
-    return seen == want or (want in seen and (not old or old not in seen))
-
-
 def variant(sig: str, value: Any) -> Any:
     return GLib.Variant(sig, value) if GLib is not None else value
 

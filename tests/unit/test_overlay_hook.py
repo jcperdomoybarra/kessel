@@ -35,6 +35,7 @@ class OverlayHookTests(unittest.TestCase):
             self.assertEqual(default_overlay_socket_path(), "")
             self.assertFalse(emit_overlay_socket(Rect(1, 2, 3, 4), "press", "OK"))
 
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "Linux-only: Unix domain socket overlay")
     def test_explicit_socket_path_env_override(self) -> None:
         with patch.dict(os.environ, {ENV_OVERLAY: "", ENV_OVERLAY_SOCK: "/tmp/custom-kessel.sock"}, clear=False):
             self.assertEqual(default_overlay_socket_path(), "/tmp/custom-kessel.sock")

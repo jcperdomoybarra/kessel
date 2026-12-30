@@ -7,6 +7,7 @@ Everything runs in temporary directories with an injected environment and fake s
 import io
 import json
 import os
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -39,7 +40,8 @@ class Env:
             home=self.home, config_home=self.home / ".config",
             env={"HOME": str(self.home), "LANG": lang},
             which=lambda name: f"/usr/bin/{name}" if name in self.binaries else None,
-            run=self._run, input_fn=self._input, is_tty=lambda: tty, out=self.out, err=self.err)
+            run=self._run, input_fn=self._input, is_tty=lambda: tty, out=self.out, err=self.err,
+            platform="linux")
         self.answer = answer
 
     def _run(self, cmd, **_kw):
@@ -320,8 +322,10 @@ class SafeWrites(unittest.TestCase):
         e.run(harness=["claude"])
         self.assertTrue((e.home / ".claude.json").is_symlink())
         self.assertIn("kessel", json.loads(real.read_text())["mcpServers"])
-        self.assertEqual(real.stat().st_mode & 0o777, 0o640)
+        if os.name != "nt":
+            self.assertEqual(real.stat().st_mode & 0o777, 0o640)
 
+    @unittest.skipIf(sys.platform == "win32", "Linux-only: POSIX file permission bits")
     def test_new_config_is_private(self):
         e = Env(self)
         e.run(harness=["claude"])

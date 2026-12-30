@@ -50,7 +50,7 @@ class LaunchAsksForAccessibilityTest(unittest.TestCase):
     def test_an_electron_app_its_link_and_its_wrapper_script(self):
         app = self._exe("opt/App/app", bundle=True)
         wrapper = self._exe("opt/App/launcher")
-        link = self.root / "bin" / "myapp"
+        link = self.root / "bin" / ("myapp.exe" if os.name == "nt" else "myapp")
         link.parent.mkdir()
         link.symlink_to(app)
         for argv0 in (app, wrapper, str(link), "myapp"):

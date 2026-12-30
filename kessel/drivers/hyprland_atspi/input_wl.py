@@ -148,7 +148,7 @@ def _run(
         )
     except (OSError, subprocess.SubprocessError):
         return None, ""
-    out = r.stdout.decode(errors="replace") if capture and r.stdout else ""
+    out = r.stdout.decode("utf-8", errors="replace") if capture and r.stdout else ""
     return r.returncode, out
 
 

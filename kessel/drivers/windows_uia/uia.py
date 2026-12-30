@@ -124,6 +124,7 @@ class ComtypesUiaBackend:
     def __init__(self, loader: Callable[[], tuple[Any, Any]] | None = None) -> None:
         self._loader = loader or _load_comtypes
         self._loaded: tuple[Any, Any, Any] | None = None  # (automation, module, cache request)
+        self._sentinel: Any = None  # IUIAutomation.ReservedNotSupportedValue
         self.error = ""
 
     @property
@@ -144,6 +145,10 @@ class ComtypesUiaBackend:
             except Exception as e:  # ImportError, OSError, COMError: all mean "no UI Automation here"
                 self.error = str(e) or type(e).__name__
                 raise UiaError("unavailable", self.error) from e
+            try:
+                self._sentinel = getattr(automation, "ReservedNotSupportedValue", None)
+            except Exception:
+                self._sentinel = None
             self._loaded = automation, module, cache
         return self._loaded
 
@@ -157,9 +162,33 @@ class ComtypesUiaBackend:
             kind = _HRESULTS.get(hresult & 0xFFFFFFFF, "failed") if isinstance(hresult, int) else "failed"
             raise UiaError(kind, str(e) or kind) from e
 
+    def _is_not_supported(self, value: Any) -> bool:
+        sentinel = self._sentinel
+        if sentinel is None or value is None:
+            return False
+        if value is sentinel:
+            return True
+        try:
+            if value == sentinel:
+                return True
+        except Exception:
+            pass
+        try:
+            import ctypes
+            return ctypes.cast(value, ctypes.c_void_p).value == ctypes.cast(sentinel, ctypes.c_void_p).value
+        except Exception:
+            return False
+
+    def _clean(self, value: Any, default: Any = None) -> Any:
+        return default if self._is_not_supported(value) else value
+
     # -- reading -----------------------------------------------------------
     def _node(self, element: Any) -> UiaNode:
-        get = element.GetCachedPropertyValue
+        raw_get = element.GetCachedPropertyValue
+
+        def get(prop: int) -> Any:
+            return self._clean(raw_get(prop))
+
         patterns = frozenset(name for name, prop in _P_AVAILABLE.items() if get(prop) is True)
         control_type = int(get(_P_CONTROL_TYPE) or 0)
         password = bool(get(_P_PASSWORD))
@@ -257,11 +286,12 @@ class ComtypesUiaBackend:
 
     def get_value(self, ref: Any) -> str:
         """Text of a field through ValuePattern, else TextPattern; never of a password."""
-        if self._call(lambda: ref.GetCurrentPropertyValue(_P_PASSWORD)):
+        if self._clean(self._call(lambda: ref.GetCurrentPropertyValue(_P_PASSWORD))):
             raise UiaError("not_supported", "password fields are not read")
         try:
             pattern = self._pattern(ref, "value")
-            return self._call(lambda: str(pattern.CurrentValue or ""))
+            value = self._clean(self._call(lambda: pattern.CurrentValue))
+            return str(value or "")
         except UiaError as e:
             if e.kind != "not_supported":
                 raise
@@ -272,7 +302,7 @@ class ComtypesUiaBackend:
         self._call(ref.SetFocus)
 
     def has_focus(self, ref: Any) -> bool:
-        return bool(self._call(lambda: ref.GetCurrentPropertyValue(_P_HAS_FOCUS)))
+        return bool(self._clean(self._call(lambda: ref.GetCurrentPropertyValue(_P_HAS_FOCUS))))
 
 
 def to_rect(box: tuple[float, float, float, float], monitors: list[Monitor]) -> Rect:

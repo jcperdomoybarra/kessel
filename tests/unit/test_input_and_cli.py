@@ -6,9 +6,13 @@ Nothing here touches the real desktop: every process goes through a patched ``in
 import contextlib
 import io
 import json
+import os
+import subprocess
+import sys
 import time
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 
 from kessel.cli.main import main, select_element
@@ -681,6 +685,21 @@ class CliTests(unittest.TestCase):
         for argv in ([], ["press", "brave"], ["media", "rewind"], ["inspect", "--max", "x"]):
             with self.subTest(argv=argv):
                 self.assertEqual(run_cli(argv)[0], 1)
+
+    def test_cli_output_never_crashes_with_non_cp1252_characters(self):
+        repo = Path(__file__).resolve().parents[2]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(repo), env.get("PYTHONPATH"))))
+        env["PYTHONUTF8"] = "0"
+        env["PYTHONIOENCODING"] = "cp1252"
+        cmd = [sys.executable, "-m", "kessel.cli.main", "doctor", "--driver",
+               "tests.unit.stdio_mock:make_unicode_driver"]
+        for extra in ((), ("--json",)):
+            with self.subTest(extra=extra):
+                res = subprocess.run([*cmd, *extra], cwd=repo, env=env, capture_output=True, timeout=20)
+                err = res.stderr.decode("utf-8", "replace")
+                self.assertEqual(res.returncode, 0, err)
+                self.assertIn("ñ € →", res.stdout.decode("utf-8"))
 
     def test_select_element_fill_prefers_editable(self):
         elements = [el("Search", role="button"), el("Search", role="entry", editable=True)]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sys
 import tempfile
 import threading
 import unittest
@@ -86,11 +87,13 @@ class AnnotateHelpersTests(unittest.TestCase):
             resolve_annotate_socket({"KESSEL_ANNOTATE_SOCKET": "", "XDG_RUNTIME_DIR": "/tmp/runtime"}),
             "/tmp/runtime/talaria/pizarra.sock",
         )
-        self.assertEqual(
-            resolve_annotate_socket({}),
-            f"/run/user/{os.getuid()}/talaria/pizarra.sock",
-        )
+        if hasattr(os, "getuid"):
+            expected = f"/run/user/{os.getuid()}/talaria/pizarra.sock"
+        else:
+            expected = f"{tempfile.gettempdir()}/talaria/pizarra.sock"
+        self.assertEqual(resolve_annotate_socket({}), expected)
 
+    @unittest.skipIf(sys.platform == "win32", "Linux-only: Unix domain socket pizarra bridge")
     def test_availability_requires_a_unix_socket(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             missing = os.path.join(tmp, "missing.sock")
@@ -153,6 +156,7 @@ class AnnotateMcpTests(unittest.TestCase):
                 self.assertFalse(body["ok"])
                 self.assertEqual(body["error"], ACTIVE_MESSAGE)
 
+    @unittest.skipIf(sys.platform == "win32", "Linux-only: Unix domain socket pizarra bridge")
     def test_active_socket_advertises_tool_and_forwards_draw_and_clear(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sock_path = os.path.join(tmp, "pizarra.sock")
@@ -186,6 +190,7 @@ class AnnotateMcpTests(unittest.TestCase):
                         "w": 120, "h": 40, "ttl": 4.0,
                     })
 
+    @unittest.skipIf(sys.platform == "win32", "Linux-only: Unix domain socket pizarra bridge")
     def test_draw_requires_x_and_y(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sock_path = os.path.join(tmp, "pizarra.sock")
@@ -197,6 +202,7 @@ class AnnotateMcpTests(unittest.TestCase):
                     self.assertEqual(response["error"]["code"], -32602)
                     self.assertIn("x and y are required", response["error"]["message"])
 
+    @unittest.skipIf(sys.platform == "win32", "Linux-only: Unix domain socket pizarra bridge")
     def test_socket_transport_failure_returns_is_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sock_path = os.path.join(tmp, "stale.sock")
@@ -209,6 +215,7 @@ class AnnotateMcpTests(unittest.TestCase):
                 self.assertTrue(result["isError"])
                 self.assertIn("pizarra overlay socket error", result["content"][0]["text"])
 
+    @unittest.skipIf(sys.platform == "win32", "Linux-only: Unix domain socket pizarra bridge")
     def test_send_annotate_empty_response_is_ok(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sock_path = os.path.join(tmp, "pizarra.sock")

@@ -98,4 +98,4 @@ Hyprland split-screen tiling on Omarchy:
 
 ### `v2.0` — Future Expansion (Deferred)
 - [ ] KDE Plasma & GNOME Wayland live QA (drivers already unit-tested).
-- [ ] Windows UI Automation driver (`drivers/windows_uia/`).
+- [x] Windows 11 UI Automation driver (`drivers/windows_uia/`) — experimental, manual install from a clone.

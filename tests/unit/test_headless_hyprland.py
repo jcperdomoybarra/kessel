@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -107,6 +108,7 @@ class ConfigTests(unittest.TestCase):
 
 
 class EnvTests(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "Linux-only: headless Hyprland harness POSIX env")
     def test_isolated_env_strips_live_session_and_keeps_path(self):
         runtime = Path("/tmp/khl-test-runtime")
         base = {
@@ -181,6 +183,7 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(discover_instance(runtime), ("sig-new", "wayland-2"))
 
 
+@unittest.skipIf(sys.platform == "win32", "Linux-only: headless Hyprland process-group lifecycle")
 class LifecycleTests(unittest.TestCase):
     def _run_start(self, *, runtime_dir=None, popen=None, run=None, clock=None, **kwargs):
         return HeadlessHyprland(

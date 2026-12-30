@@ -1,8 +1,8 @@
 # Drivers & Desktop Support Matrix
 
-Kessel separates desktop-environment specifics into small drivers built on top of `kessel/drivers/linux_common/` (shared AT-SPI2 reader, MPRIS media client, PNG/SoM helpers, and ephemeral `/dev/uinput` devices).
+Kessel separates desktop-environment specifics into small drivers; the Linux drivers share `kessel/drivers/linux_common/` (AT-SPI2 reader, MPRIS media client, PNG/SoM helpers, and ephemeral `/dev/uinput` devices).
 
-**Support status:** only **Hyprland (Omarchy)** and **XFCE / X11 (Linux Mint)** (including `Xvnc + XFCE`) are live-tested and supported today. **KDE Plasma (Wayland)**, **GNOME (Wayland)**, and **Windows (UI Automation)** are **planned / in the backlog** (live QA pending).
+**Support status:** only **Hyprland (Omarchy)** and **XFCE / X11 (Linux Mint)** (including `Xvnc + XFCE`) are live-tested and supported today. **Windows 11** (`windows_uia`) is **experimental** (manual install from a clone). **KDE Plasma (Wayland)** and **GNOME (Wayland)** are **planned / in the backlog** (live QA pending).
 
 ---
 
@@ -14,7 +14,7 @@ Kessel separates desktop-environment specifics into small drivers built on top o
 | **XFCE / X11 (Linux Mint)** — also covers Hermes Bot Screen (`Xvnc + XFCE`); same driver targets other X11 desktops (Cinnamon, MATE, i3, Openbox), not individually live-tested | `x11_atspi` | `ctypes` `libX11.so.6` (EWMH/ICCCM + RandR) | AT-SPI2 | `XGetImage` (in-memory, zero temp files) | `ctypes` `libXtst.so.6` + ephemeral X11 clipboard | **Tested & supported** — live QA verified on XFCE / X11 and Hermes Bot Screen |
 | **KDE Plasma Wayland (KWin 6)** | `kde_wayland` | Ephemeral KWin D-Bus scripts (`org.kde.KWin /Scripting`) | AT-SPI2 | `spectacle -b -n` | Ephemeral `/dev/uinput` (`EV_ABS` + keyboard) + `wl-copy` | **Planned (backlog)** — live QA pending |
 | **GNOME Wayland (Mutter)** | `gnome_wayland` | AT-SPI2 windows (zero-setup) or optional `window-calls` D-Bus extension | AT-SPI2 | `gnome-screenshot` / Shell D-Bus | Ephemeral `/dev/uinput` (`EV_ABS` + keyboard) + `wl-copy` | **Planned (backlog)** — live QA pending |
-| **Windows (Win32 + UI Automation)** | `windows_uia` | Win32 (`user32`/`gdi32`/`dwmapi`, per-monitor DPI aware) | UI Automation via optional `comtypes` | GDI `BitBlt` (in-memory PNG) + optional Pillow SoM | UI Automation patterns (background) + Win32 `SendInput` (foreground) | **Planned (backlog)** — live QA pending |
+| **Windows 11 (Win32 + UI Automation)** | `windows_uia` | Win32 (`user32`/`gdi32`/`dwmapi`, per-monitor DPI aware) | UI Automation via optional `comtypes` | GDI `BitBlt` (in-memory PNG) + optional Pillow SoM | UI Automation patterns (background) + Win32 `SendInput` (foreground) | **Experimental** — manual install; live QA on Windows 11 |
 
 ---
 
@@ -98,11 +98,28 @@ Mutter intentionally restricts external processes from listing or focusing arbit
 
 ---
 
-## 6. Windows — UI Automation (`windows_uia`) — *Experimental / Backlog (Unit-Tested, Pending Live QA)*
+## 6. Windows 11 — UI Automation (`windows_uia`) — *Experimental*
 
-The driver ships in the package but is only selectable on Windows; it has unit tests and **no live QA yet**.
+The driver ships in the package and is selected automatically on Windows; it is **experimental**. `install.py` is Linux-only, so Windows 11 is installed manually from a clone:
+
+1. Install Python 3.11+ and Git: `winget install Python.Python.3.13` and `winget install Git.Git`.
+2. Clone the repository, create a venv and install the Windows extra:
+   ```powershell
+   git clone https://github.com/jcperdomoybarra/kessel.git
+   cd kessel
+   python -m venv .venv
+   .venv\Scripts\python.exe -m pip install -e ".[windows]"
+   ```
+3. Install Tesseract with `winget install UB-Mannheim.TesseractOCR` and copy `spa.traineddata` from `tesseract-ocr/tessdata_fast` into `C:\Program Files\Tesseract-OCR\tessdata` (the winget package does not include it).
+4. Install the Microsoft VC++ x64 redistributable required by RapidOCR: `winget install Microsoft.VCRedist.2015+.x64`.
+5. Run `.venv\Scripts\kessel.exe setup` (wires detected harnesses; only prints the Windows dependency hints) and `.venv\Scripts\kessel.exe doctor`.
 
 - **Windowing:** Win32 `EnumWindows` + DWM cloaked/frame queries (per-monitor DPI aware), shell windows filtered out. `move_window` returns `not_supported` because Windows has no public API to move another app's window between virtual desktops.
-- **Structured UI:** UI Automation tree through optional `comtypes` (`pip install comtypes`); without it `doctor` reports a warning and only windows, input and screenshots work. Background actions use UI Automation patterns (`Invoke`, `Toggle`, `Value`, `SelectionItem`, `ExpandCollapse`).
+- **Structured UI:** UI Automation tree through optional `comtypes` (`pip install comtypes`, included in `.[windows]`); without it `doctor` reports a warning and only windows, input and screenshots work. Background actions use UI Automation patterns (`Invoke`, `Toggle`, `Value`, `SelectionItem`, `ExpandCollapse`).
 - **Visual capture:** GDI `BitBlt` into an in-memory PNG, with optional Pillow set-of-marks annotation and occlusion checks.
-- **Input:** Win32 `SendInput` for foreground keyboard/mouse (including Unicode input); elevated windows still require Kessel to run elevated, and a locked/secure desktop is reported clearly.
+- **Input:** Win32 `SendInput` for foreground keyboard/mouse (including Unicode input); a locked/secure desktop is reported clearly.
+- **Limitations:**
+  - RapidOCR's bundled model has no `ñ` or `€`; use Tesseract with `spa+eng`.
+  - Elevated (Administrator) windows are not supported unless Kessel runs elevated too (Windows silently blocks input to them).
+  - Media control is not implemented (`media_status` is empty, `media_control` returns `not_supported`) and virtual desktops are not managed (`move_window` returns `not_supported`).
+  - `launch` can start any program requested by name — including interpreters such as `cmd` or `powershell` — without confirmation, same as on Linux. When a `.cmd`/`.bat` launcher needs `cmd.exe` (no real `.exe` is resolved), paths/arguments containing shell metacharacters (`& | < > ^ % ! "`, CR or LF) are rejected instead of escaped.

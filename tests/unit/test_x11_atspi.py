@@ -8,6 +8,7 @@ import base64
 import contextlib
 import os
 import struct
+import sys
 import time
 import unittest
 import zlib
@@ -729,6 +730,7 @@ class X11ClientNoDisplayTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue("DISPLAY" in detail or "libX11" in detail)
 
+    @unittest.skipIf(sys.platform == "win32", "Linux-only: X11 client display handling")
     def test_actions_fail_cleanly_without_display(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             client = X11Client()
@@ -1189,6 +1191,7 @@ class MakeDriverTests(unittest.TestCase):
                 self.assertEqual(driver.name, "x11_atspi")
                 self.assertEqual(driver.x11.dpy, 0)  # constructing never connects to X
 
+    @unittest.skipIf(sys.platform == "win32", "Linux-only: X11 bot desktop autodetection")
     def test_autodetect_bot_desktop(self):
         driver = make_driver(env={"XDG_SESSION_TYPE": "x11", "DISPLAY": ":1"})
         self.assertIsInstance(driver, X11AtspiDriver)
