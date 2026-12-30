@@ -66,6 +66,7 @@ FILE_NAME = re.compile(r"\s*\S+\.[^\W_]{1,5}\s*")  # 'borrar.txt': clicking it s
 EDITABLE_TARGET_ROLES = ("entry", "text", "password text", "textbox", "searchbox", "spinbutton", "spin button")
 # Their AT-SPI action is not a click (a cell expands or activates): click_text clicks them where they are.
 POINTER_ROLES = ("table cell", "tree item", "icon", "desktop icon", "row header")
+_COMMAND_ROLES = frozenset({"button", "check box", "radio button", "menu item", "menu", "link"})
 # A structured read this thin on a large window also gets OCR (same window area as ADR-02).
 POOR_READ_MAX_CONTROLS = 3
 LARGE_WINDOW_PX = 400_000
@@ -1895,22 +1896,24 @@ class MtpRunner:
                 "The window or target changed since confirmation was requested; nothing was done. "
                 "Read the screen and ask the user again."))
 
-    def _risk_check(self, label: str, confirmed: bool, *, found: bool = False) -> None:
+    def _risk_check(self, label: str, confirmed: bool, *, found: bool = False,
+                    attributes: dict[str, Any] | None = None) -> None:
         """``found``: the label was read in the bound window, so where it sits counts too (see RiskGuard)."""
         if FILE_NAME.fullmatch(label):
             return
+        el = Element(0, "button", label, attributes=dict(attributes or {}))
         win = self.ctx.window
         dialog = self._is_dialog(win) if found else None
         screen = [win.title if win else "", *self._screen_parts()] if found else []
         if dialog and not confirmed and is_answer(label):  # a structured read may lack the question
             screen += self.engine.dialog_texts(win)
         allowed, reason = self.engine.risk_guard.check(
-            Element(0, "button", label), confirmed=confirmed, action="click_text", dialog=dialog, screen=screen)
+            el, confirmed=confirmed, action="click_text", dialog=dialog, screen=screen)
         # a structured read lacks a web page's question; asked second, so that it can only add a refusal
         if allowed and found and not confirmed and win and judged_by_screen(label) and (
                 page := self.engine.page_texts(win, thorough=True)):
             allowed, reason = self.engine.risk_guard.check(
-                Element(0, "button", label), action="click_text", dialog=dialog, screen=[*screen, *page])
+                el, action="click_text", dialog=dialog, screen=[*screen, *page])
         if not allowed:
             raise StepError("confirmation_required", reason)
 
@@ -2058,7 +2061,26 @@ class MtpRunner:
         if not self._cdp_snapshot_live():  # a CDP snapshot may deliver in the background
             self._require_foreground("click_text", a["delivery_mode"])
         match = a["match"]
-        self._risk_check(match, a["confirmed"])  # before anything is clicked
+        driver = getattr(self.engine, "driver", None)
+        if (self.ctx.last_snapshot is None and getattr(driver, "controls_first", False)
+                and (a["button"], a["click_count"]) == ("left", 1)):
+            try:
+                self._read_structured(200)
+                target = self._structured_target(match, a["nth"])
+            except Exception:  # read error or ambiguous target: the old path decides
+                self.ctx.last_snapshot = None
+            else:
+                if not (target is not None and target.role in _COMMAND_ROLES
+                        and not is_answer(target.label) and not judged_by_screen(target.label)):
+                    self.ctx.last_snapshot = None
+        target = None
+        if self.ctx.last_snapshot is not None:
+            try:
+                target = self._structured_target(match, a["nth"])
+            except StepError:
+                target = None
+        if not (target is not None and self.engine.risk_guard.only_clears(target)):
+            self._risk_check(match, a["confirmed"])  # before anything is clicked
         app = self.ctx.app or ""
         anchor_key = a["remember_as"] or match
         had_anchor = bool(app and self._engram_call(("lookup_anchor", "get_anchor"), app, anchor_key))
@@ -2069,7 +2091,7 @@ class MtpRunner:
             # A row only the pointer can click is judged whole: nothing else would.
             pointer = el.attributes.get("pointer_only")
             if not _is_editable_target(el) and (pointer or len(el.label.split()) <= BUTTON_LABEL_WORDS):
-                self._risk_check(el.label, a["confirmed"], found=True)
+                self._risk_check(el.label, a["confirmed"], found=True, attributes=el.attributes)
             if pointer:  # it is verified to be where it was, so an earlier action does not matter
                 point = self._pointer_point(el)
                 if point and (done := self._click_element(el, point, a)):
@@ -2212,7 +2234,7 @@ class MtpRunner:
         """Act on a control just read, after the risk check; None when it changed meanwhile."""
         editable, pointer = _is_editable_target(el), el.attributes.get("pointer_only")
         if not editable and (pointer or len(el.label.split()) <= BUTTON_LABEL_WORDS):
-            self._risk_check(el.label, a["confirmed"], found=True)
+            self._risk_check(el.label, a["confirmed"], found=True, attributes=el.attributes)
         # A field is clicked where it is: its AT-SPI action is Enter. So are cells and right / double clicks.
         if editable or pointer or el.role in POINTER_ROLES or (a["button"], a["click_count"]) != ("left", 1):
             return self._click_element(el, point, a)

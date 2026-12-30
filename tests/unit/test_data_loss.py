@@ -10,7 +10,7 @@ from kessel.core.safety import RiskGuard, activation_key
 from kessel.core.types import Element, Window
 from kessel.drivers.linux_common import atspi_focus
 from tests.unit.test_modal_dialogs import DIALOG, ModalDriver
-from tests.unit.test_mtp_runner import make_runner
+from tests.unit.test_mtp_runner import T3_ID, OpaqueAppDriver, make_runner
 
 SAVE_QUESTIONS = (
     "Do you want to save the modified files?", "pe Do you want:to save the modified files?",
@@ -266,6 +266,80 @@ class ReadDialogTest(unittest.TestCase):
                                 many=lambda calls, ms=0: [answer(o, m, a) for o, _, m, a in calls])
         got = atspi_focus.read_dialog(atspi, Window("1", 1, "xed", ""))
         self.assertEqual(got, ([("Cancelar", False, False), ("Reemplazar", True, True)], True, [REPLACE]))
+
+
+class ClearOnlyTest(unittest.TestCase):
+    """Spanish 'Borrar' on a developer-id clear control is not a delete; outside dialogs only."""
+
+    def _risky(self, label, aid="", dialog=None):
+        attrs = {"automation_id": aid} if aid else {}
+        return RiskGuard().is_risky(Element(0, "button", label, attributes=attrs), dialog=dialog)[0]
+
+    def test_clear_ids_exempt_only_a_bare_borrar(self):
+        for aid in ("clearButton", "ClearButton", "btnClear", "clear_button", "clear.button", "clear"):
+            self.assertFalse(self._risky("Borrar", aid), aid)
+            self.assertTrue(self._risky("Borrar", aid, dialog=True), aid)
+        self.assertFalse(self._risky("Borrar", "bt_clear"))
+
+    def test_other_labels_and_ids_stay_risky(self):
+        for label, aid in (("Borrar", ""), ("Borrar", "deleteButton"), ("Borrar", "clearHistoryButton"),
+                           ("Borrar", "PrimaryButton"), ("Borrar", "clearAll"),
+                           ("Borrar", "clearMemoryButton"), ("Borrar", "removeButton"),
+                           ("Borrar todo", "clearButton"), ("Borrar entrada", "clearButton"),
+                           ("Eliminar", "clearButton"), ("Delete", "clearButton")):
+            self.assertTrue(self._risky(label, aid), (label, aid))
+
+    def test_runner_click_text_allows_clear_and_blocks_real_deletes(self):
+        class Recorder(OpaqueAppDriver):
+            def __init__(self, elements):
+                super().__init__(elements=elements)
+                self.presses = []
+
+            def press(self, element, *, delivery_mode="background"):
+                self.presses.append(element.label)
+                return super().press(element, delivery_mode=delivery_mode)
+
+        def click(elements, match):
+            driver = Recorder(elements)
+            out = make_runner(driver, perception=None).run([
+                {"op": "focus", "window": T3_ID},
+                {"op": "read_screen", "mode": "structured"},
+                {"op": "click_text", "match": match},
+            ])
+            return out, driver
+
+        out, driver = click([Element(0, "button", "Borrar",
+                                     attributes={"automation_id": "clearButton"})], "Borrar")
+        self.assertTrue(out["ok"], out["steps"])
+        self.assertEqual(driver.presses, ["Borrar"])
+        for label, aid in (("Borrar", "deleteButton"), ("Eliminar", "clearButton"),
+                           ("Borrar todo", "clearButton")):
+            out, driver = click([Element(0, "button", label, attributes={"automation_id": aid})], label)
+            self.assertEqual(out["error_code"], "confirmation_required", (label, aid))
+            self.assertEqual(driver.presses, [], (label, aid))
+            self.assertEqual(driver.ops("click_xy"), [], (label, aid))
+
+    def test_runner_click_text_keeps_borrar_clear_blocked_in_a_dialog(self):
+        class DialogRecorder(ModalDriver):
+            def __init__(self, elements):
+                super().__init__(elements=elements)
+                self.open_dialog()
+                self.presses = []
+
+            def press(self, element, *, delivery_mode="background"):
+                self.presses.append(element.label)
+                return super().press(element, delivery_mode=delivery_mode)
+
+        driver = DialogRecorder([Element(0, "button", "Borrar",
+                                         attributes={"automation_id": "clearButton"})])
+        out = make_runner(driver, perception=None).run([
+            {"op": "focus", "window": DIALOG},
+            {"op": "read_screen", "mode": "structured"},
+            {"op": "click_text", "match": "Borrar"},
+        ])
+        self.assertEqual(out["error_code"], "confirmation_required", out["steps"])
+        self.assertEqual(driver.presses, [])
+        self.assertEqual(driver.ops("click_xy"), [])
 
 
 if __name__ == "__main__":

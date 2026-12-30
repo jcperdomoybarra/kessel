@@ -567,6 +567,90 @@ class GuardsTest(unittest.TestCase):
         self.assertEqual(out["error_code"], "app_not_found")
 
 
+class ControlsFirstDriver(OpaqueAppDriver):
+    controls_first = True
+
+    def __init__(self, elements):
+        super().__init__(elements=elements)
+        self.presses = []
+
+    def press(self, element, *, delivery_mode="background"):
+        self.presses.append(element.label)
+        return super().press(element, delivery_mode=delivery_mode)
+
+
+class ControlsFirstTest(unittest.TestCase):
+    FOCUS = {"op": "focus", "window": T3_ID}
+
+    def run_click(self, driver, match, **step):
+        perception = FakePerception()
+        out = make_runner(driver, perception=perception).run(
+            [self.FOCUS, {"op": "click_text", "match": match, **step}], return_image="never")
+        return out, perception
+
+    def test_first_button_click_presses_without_capture_or_ocr(self):
+        driver = ControlsFirstDriver([Element(0, "button", "Guardar")])
+        out, perception = self.run_click(driver, "Guardar")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(driver.presses, ["Guardar"])
+        self.assertEqual(driver.captures, 0)
+        self.assertEqual(perception.calls, [])
+        self.assertIn("(structured)", out["steps"][1]["message"])
+
+    def test_clear_label_borrar_still_takes_the_structured_path(self):
+        driver = ControlsFirstDriver([
+            Element(0, "button", "Borrar", attributes={"automation_id": "clearButton"})])
+        out, perception = self.run_click(driver, "Borrar")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(driver.presses, ["Borrar"])
+        self.assertEqual(driver.captures, 0)
+        self.assertEqual(perception.calls, [])
+
+    def test_list_item_target_falls_back_to_the_old_ocr_path(self):
+        driver = ControlsFirstDriver([Element(0, "list item", "New chat")])
+        out, perception = self.run_click(driver, "New chat")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(driver.presses, [])
+        self.assertEqual(len(driver.ops("click_xy")), 1)
+        self.assertGreaterEqual(driver.captures, 1)
+        self.assertIn("ocr_png", perception.calls)
+
+    def test_double_click_falls_back_to_the_old_ocr_path(self):
+        driver = ControlsFirstDriver([Element(0, "button", "New chat")])
+        out, perception = self.run_click(driver, "New chat", click_count=2)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(driver.presses, [])
+        self.assertEqual(len(driver.ops("click_xy")), 1)
+        self.assertGreaterEqual(driver.captures, 1)
+        self.assertIn("ocr_png", perception.calls)
+
+    def test_no_answer_falls_back_to_the_old_ocr_path(self):
+        driver = ControlsFirstDriver([Element(0, "button", "No")])
+        perception = {"ocr_png": lambda png: ([{"text": "No", "x": 40, "y": 50, "w": 30, "h": 20}], "fake")}
+        out = make_runner(driver, perception=perception).run(
+            [self.FOCUS, {"op": "click_text", "match": "No"}], return_image="never")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(driver.presses, [])
+        self.assertEqual(len(driver.ops("click_xy")), 1)
+        self.assertGreaterEqual(driver.captures, 1)
+
+    def test_without_controls_first_the_old_path_never_reads_controls(self):
+        driver = OpaqueAppDriver(elements=[Element(0, "button", "New chat")])
+        out, perception = self.run_click(driver, "New chat")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(driver.ops("inspect"), [])
+        self.assertGreaterEqual(driver.captures, 1)
+        self.assertIn("ocr_png", perception.calls)
+        self.assertEqual(len(driver.ops("click_xy")), 1)
+
+    def test_risky_eliminar_still_asks_and_presses_nothing(self):
+        driver = ControlsFirstDriver([Element(0, "button", "Eliminar")])
+        out, _ = self.run_click(driver, "Eliminar")
+        self.assertEqual(out["error_code"], "confirmation_required", out["steps"])
+        self.assertEqual(driver.presses, [])
+        self.assertEqual(driver.ops("click_xy"), [])
+
+
 class ValidationTest(unittest.TestCase):
     def test_invalid_programs_raise_value_error(self):
         bad = [

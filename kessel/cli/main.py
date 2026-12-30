@@ -192,7 +192,8 @@ def _print_snapshot(snap: Snapshot) -> None:
     for e in snap.elements:
         print(f"[{e.index}] {e.role} | {e.label} | {e.value} | {_fmt_rect(e.rect)}")
     if snap.truncated:
-        print("(truncated: raise --max to see more)")
+        print(f"(truncated: {snap.truncated_hint})" if snap.truncated_hint
+              else "(truncated: raise --max to see more)")
 
 
 # ---------------------------------------------------------------------------

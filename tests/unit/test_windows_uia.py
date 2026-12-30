@@ -13,6 +13,7 @@ from unittest import mock
 import kessel.drivers
 from kessel.core.engine import KesselEngine
 from kessel.core.safety import RiskGuard
+from kessel.adapters.mcp.server import McpServer
 from kessel.core.types import Element, Window
 from kessel.drivers.windows_uia import WindowsUiaDriver
 from kessel.drivers.windows_uia import driver as driver_module
@@ -319,6 +320,80 @@ class InspectTests(FastWaits):
         backend.truncated = True
         self.assertTrue(driver.inspect().truncated)
 
+    def test_virtualized_list_is_reported_as_truncated_with_hint(self):
+        driver, _, _ = build(
+            node("items", U.LIST, "Items View", vertical_percent=0.0665, item_container=True),
+            node("row", U.LIST_ITEM, "file.txt"),
+        )
+        snap = driver.inspect()
+        self.assertTrue(snap.truncated)
+        self.assertIn("more content is scrolled out of view", snap.note)
+        self.assertIn("'Items View' shows 0.1% of it", snap.note)
+        self.assertEqual(snap.truncated_hint, "scroll to see the rest, see note")
+        server = McpServer(KesselEngine(driver, risk_guard=RiskGuard(),
+                                        cdp=mock.Mock(is_enabled=lambda: False)))
+        text = server._describe(snap, None, (800, 600))
+        self.assertIn("truncated: true (scroll to see the rest, see note)", text)
+        self.assertNotIn("raise max_elements", text)
+
+    def test_scrolled_containers_skip_non_scrollable_and_irrelevant_lists(self):
+        driver, _, _ = build(
+            node("items", U.LIST, "Items View", vertical_percent=None, item_container=True),
+            node("row", U.LIST_ITEM, "file.txt"),
+        )
+        snap = driver.inspect()
+        self.assertFalse(snap.truncated)
+        self.assertEqual(snap.truncated_hint, "")
+        driver, _, _ = build(
+            node("items", U.LIST, "Items View", vertical_percent=0.5, item_container=False),
+            node("row", U.LIST_ITEM, "file.txt"),
+        )
+        self.assertFalse(driver.inspect(seen_only=False).truncated)
+        self.assertTrue(driver.inspect().truncated)  # seen_only=True trusts the visible scroll percent
+
+    def test_horizontal_scroll_counts_only_without_a_column_header(self):
+        cases = (
+            ("header + horizontal only", True, 50.0, None, False),
+            ("header + vertical only", True, None, 50.0, True),
+            ("no header + horizontal only", False, 50.0, None, True),
+            ("header + both axes", True, 50.0, 20.0, True),
+        )
+        for label, has_header, horizontal, vertical, truncated in cases:
+            with self.subTest(label):
+                driver, _, _ = build(
+                    node("items", U.LIST, "Items View", has_header=has_header,
+                         horizontal_percent=horizontal, vertical_percent=vertical, item_container=True),
+                    node("row", U.LIST_ITEM, "file.txt"),
+                )
+                self.assertEqual(driver.inspect().truncated, truncated)
+
+    def test_max_elements_cap_keeps_the_raise_max_advice(self):
+        driver, _, _ = build(
+            node("items", U.LIST, "Items View", vertical_percent=0.0665, item_container=True),
+            node("b1", U.BUTTON, "One"), node("b2", U.BUTTON, "Two"),
+        )
+        snap = driver.inspect(max_elements=1)
+        self.assertEqual((len(snap.elements), snap.truncated, snap.truncated_hint), (1, True, ""))
+        server = McpServer(KesselEngine(driver, risk_guard=RiskGuard(),
+                                        cdp=mock.Mock(is_enabled=lambda: False)))
+        self.assertIn("truncated: true (raise max_elements)", server._describe(snap, None, (800, 600)))
+
+    def test_only_three_smallest_scrolled_containers_are_named(self):
+        driver, _, _ = build(
+            node("a", U.LIST, "Alpha", vertical_percent=50.0, item_container=True),
+            node("b", U.TREE, "Tiny", vertical_percent=0.02, item_container=True),
+            node("c", U.DATA_GRID, "Middle", vertical_percent=10.0, item_container=True),
+            node("d", U.TABLE, "", vertical_percent=20.0, item_container=True),
+            node("row", U.LIST_ITEM, "file.txt"),
+        )
+        note = driver.inspect().note
+        self.assertIn("'Tiny' shows 0.1% of it", note)
+        self.assertIn("'Middle' shows 10.0% of it", note)
+        self.assertIn("'list' shows 20.0% of it", note)
+        self.assertNotIn("Alpha", note)
+        self.assertLess(note.index("Tiny"), note.index("Middle"))
+        self.assertLess(note.index("Middle"), note.index("list"))
+
     def test_notes_when_there_is_nothing_to_read(self):
         driver, win32, backend = build()
         self.assertTrue(driver.inspect().note.startswith("no controls exposed"))
@@ -584,6 +659,38 @@ class EngineTests(FastWaits):
         self.assertEqual(result.code, "confirmation_required")
         self.assertEqual(win32.events, [])
 
+    def test_spanish_clear_button_press_is_allowed_but_other_borrar_stays_blocked(self):
+        driver, _, backend = build(
+            node("clear", U.BUTTON, "Borrar", automation_id="clearButton", patterns=["invoke"]))
+        engine = self.engine(driver)
+        snap = engine.inspect(APP_ID)
+        self.assertTrue(engine.press(0, snapshot_id=snap.snapshot_id).ok)
+        self.assertEqual(backend.made("invoke"), ["clear"])
+
+        for label, aid in (("Borrar", ""), ("Borrar", "deleteButton"), ("Borrar", "clearHistoryButton"),
+                           ("Borrar", "PrimaryButton"), ("Borrar todo", "clearButton"),
+                           ("Eliminar", "clearButton")):
+            driver, _, backend = build(
+                node("b", U.BUTTON, label, automation_id=aid, patterns=["invoke"]))
+            engine = self.engine(driver)
+            snap = engine.inspect(APP_ID)
+            result = engine.press(0, snapshot_id=snap.snapshot_id)
+            self.assertEqual(result.code, "confirmation_required", (label, aid))
+            self.assertEqual(backend.made("invoke"), [], (label, aid))
+
+    def test_spanish_clear_button_in_a_dialog_is_still_blocked(self):
+        tree = [node("root", U.WINDOW),
+                node("clear", U.BUTTON, "Borrar", automation_id="clearButton", patterns=["invoke"])]
+        driver, _, backend = build(
+            trees={DIALOG: tree},
+            windows=(info(DIALOG, owner=APP, pid=APP + 1), info(APP, enabled=False)),
+        )
+        dialog = driver.list_windows()[-1]
+        engine = self.engine(driver)
+        snap = engine.inspect(dialog.id)
+        self.assertEqual(engine.press(0, snapshot_id=snap.snapshot_id).code, "confirmation_required")
+        self.assertEqual(backend.made("invoke"), [])
+
 
 class DoctorTests(unittest.TestCase):
     def test_off_windows_it_says_so(self):
@@ -713,7 +820,8 @@ class ComtypesBackendTests(unittest.TestCase):
         element = FakeElement(
             {30003: U.EDIT, 30005: sentinel, 30010: True, 30019: sentinel, 30022: sentinel,
              30001: sentinel, 30031: sentinel, 30043: True, 30045: sentinel, 30046: sentinel,
-             30079: sentinel, 30086: sentinel, 30096: sentinel},
+             30079: sentinel, 30086: sentinel, 30096: sentinel, 30034: sentinel, 30054: sentinel,
+             30056: sentinel, 30057: sentinel, 30058: sentinel, 30108: sentinel},
             patterns={10002: unknown},
         )
         element.GetCurrentPropertyValue = lambda prop: sentinel if prop == 30008 else element.props.get(prop)
@@ -728,10 +836,37 @@ class ComtypesBackendTests(unittest.TestCase):
         self.assertEqual((node.name, node.password, node.rect, node.offscreen), ("", False, None, False))
         self.assertEqual((node.toggle_state, node.selected, node.read_only, node.is_default),
                          (None, None, False, False))
+        self.assertEqual((node.horizontal_percent, node.vertical_percent, node.item_container, node.has_header),
+                         (None, None, False, False))
         self.assertEqual(node.patterns, {"value"})
         self.assertEqual(node.value, "")
         self.assertFalse(self.backend.has_focus(element))
         self.assertEqual(self.backend.get_value(element), "typed")
+
+    def test_scroll_and_item_container_properties(self):
+        lst = FakeElement({30003: U.LIST, 30005: "Items View", 30001: (0.0, 0.0, 200.0, 100.0),
+                           30034: True, 30054: 80.0, 30056: 5.0, 30057: True, 30058: True, 30108: True})
+        root = FakeElement({30003: U.WINDOW}, [lst])
+        self.automation.ElementFromHandleBuildCache.return_value = root
+        self.automation.ControlViewWalker = FakeWalker(root)
+        nodes, _ = self.backend.read_tree(APP)
+        self.assertEqual((nodes[1].horizontal_percent, nodes[1].vertical_percent, nodes[1].item_container),
+                         (80.0, 5.0, True))
+
+    def test_read_tree_marks_containers_with_a_direct_header_child(self):
+        header = FakeElement({30003: U.HEADER, 30005: "Name"})
+        headered = FakeElement({30003: U.LIST, 30005: "Items View"}, [header])
+        plain = FakeElement({30003: U.LIST, 30005: "Other"})
+        nested = FakeElement({30003: U.LIST, 30005: "Nested"},
+                             [FakeElement({30003: U.PANE}, [FakeElement({30003: U.HEADER})])])
+        root = FakeElement({30003: U.WINDOW}, [headered, plain, nested])
+        self.automation.ElementFromHandleBuildCache.return_value = root
+        self.automation.ControlViewWalker = FakeWalker(root)
+        nodes, _ = self.backend.read_tree(APP)
+        by_ref = {n.ref: n for n in nodes}
+        self.assertTrue(by_ref[headered].has_header)
+        self.assertFalse(by_ref[plain].has_header)
+        self.assertFalse(by_ref[nested].has_header)
 
     def test_loader_failure_is_reported_not_raised(self):
         def loader():

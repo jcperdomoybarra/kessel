@@ -95,6 +95,7 @@ class Snapshot:
     note: str = ""
     truncated: bool = False
     created_at: float = field(default_factory=time.time)
+    truncated_hint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {

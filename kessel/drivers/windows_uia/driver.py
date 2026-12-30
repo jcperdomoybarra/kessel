@@ -95,6 +95,7 @@ class WindowsUiaDriver(OSDriver):
     name = "windows_uia"
     reports_modal = True
     close_prompt_before_close = True
+    controls_first = True  # reading controls is cheap; a press needs no pointer
 
     def __init__(self, win32: Win32Api | None = None, uia: UiaClient | None = None) -> None:
         self.win32 = win32 or Win32Api()
@@ -284,17 +285,29 @@ class WindowsUiaDriver(OSDriver):
             if not self.uia.available:
                 return empty(f"UI Automation unavailable: {self.uia.error}")
             monitors = self.win32.monitors()
-            elements, truncated = self.uia.inspect(
+            elements, truncated, scrolled = self.uia.inspect(
                 info.hwnd, window.id, monitors, seen_only=seen_only, max_elements=max_elements
             )
         except (UiaError, Win32Error) as e:
             return empty(f"UI Automation read failed: {e}")
+        cut = truncated
         note = ""
         if not elements:
             note = "the read was cut short" if truncated else "no controls exposed by this window"
+        hint = ""
+        if scrolled:
+            shown = sorted(scrolled, key=lambda item: item[1])[:3]
+            parts = ", ".join(
+                f"'{name or 'list'}' shows {max(percent, 0.1):.1f}% of it" for name, percent in shown)
+            sentence = f"more content is scrolled out of view ({parts}): scroll to see the rest"
+            note = f"{note}; {sentence}" if note else sentence
+            truncated = True
+            if not cut:
+                hint = "scroll to see the rest, see note"
         return Snapshot(
             snapshot_id=uuid.uuid4().hex[:12], window=window, elements=elements,
             width=info.rect[2], height=info.rect[3], mode="ax", truncated=truncated, note=note,
+            truncated_hint=hint,
         )
 
     def _occlusion(self, info: WindowInfo) -> str | None:

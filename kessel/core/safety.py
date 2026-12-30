@@ -205,6 +205,7 @@ def _normalize(text: str) -> str:
 _COMPILED = tuple(
     (p, re.compile("(?:^| )" + re.escape(p) + "(?: |$)")) for p in _RISK_PATTERNS
 )
+_CLEAR_ID_WORDS = frozenset({"clear", "button", "btn", "bt", "key"})
 
 
 class RiskGuard:
@@ -224,6 +225,16 @@ class RiskGuard:
             raise ValueError(f"Invalid risk mode: {mode!r}")
         self.mode = mode
 
+    @staticmethod
+    def only_clears(element: Element) -> bool:
+        """A localized 'Borrar' that is really a clear control: the developer id says only clear."""
+        if _normalize(element.label) != "borrar":
+            return False
+        raw = str(element.attributes.get("automation_id") or "")
+        spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", raw)
+        words = [word.casefold() for word in re.split(r"[^A-Za-z0-9]+", spaced) if word]
+        return words.count("clear") == 1 and all(word in _CLEAR_ID_WORDS for word in words)
+
     def is_risky(self, element: Element, *, submit: bool = False, dialog: bool | None = None,
                  screen: Iterable[str] = ()) -> tuple[bool, str]:
         """Return ``(risky, pattern)``. Non-actionable roles only count if ``submit``.
@@ -239,6 +250,8 @@ class RiskGuard:
             return True, "a control without a name, what it does cannot be read"
         for pattern, regex in _COMPILED:
             if regex.search(label):
+                if dialog is not True and self.only_clears(element):
+                    continue
                 return True, pattern
         if dialog and is_answer(label) and (why := _answer_loses_data(label, screen)):
             return True, why

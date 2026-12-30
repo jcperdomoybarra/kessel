@@ -49,6 +49,10 @@ _STATE_SYSTEM_DEFAULT = 0x100
 _P_BOUNDS, _P_CONTROL_TYPE, _P_NAME, _P_HAS_FOCUS, _P_FOCUSABLE, _P_ENABLED = 30001, 30003, 30005, 30008, 30009, 30010
 _P_AUTOMATION_ID, _P_CLASS_NAME, _P_HELP_TEXT, _P_PASSWORD, _P_OFFSCREEN = 30011, 30012, 30013, 30019, 30022
 _P_TOGGLE_STATE, _P_VALUE, _P_READ_ONLY, _P_SELECTED, _P_LEGACY_STATE = 30086, 30045, 30046, 30079, 30096
+_P_SCROLL_AVAILABLE = 30034
+_P_HORIZONTAL_VIEW_SIZE, _P_VERTICAL_VIEW_SIZE = 30054, 30056
+_P_HORIZONTALLY_SCROLLABLE, _P_VERTICALLY_SCROLLABLE = 30057, 30058
+_P_ITEM_CONTAINER_AVAILABLE = 30108
 # pattern name -> "is available" property id
 _P_AVAILABLE = {
     "expand_collapse": 30028, "invoke": 30031, "scroll_item": 30035, "selection_item": 30036,
@@ -57,7 +61,8 @@ _P_AVAILABLE = {
 _PROPERTIES = (
     _P_BOUNDS, _P_CONTROL_TYPE, _P_NAME, _P_HAS_FOCUS, _P_FOCUSABLE, _P_ENABLED, _P_AUTOMATION_ID,
     _P_CLASS_NAME, _P_HELP_TEXT, _P_PASSWORD, _P_OFFSCREEN, _P_TOGGLE_STATE, _P_VALUE, _P_READ_ONLY,
-    _P_SELECTED, _P_LEGACY_STATE, *_P_AVAILABLE.values(),
+    _P_SELECTED, _P_LEGACY_STATE, _P_SCROLL_AVAILABLE, _P_HORIZONTAL_VIEW_SIZE, _P_VERTICAL_VIEW_SIZE,
+    _P_HORIZONTALLY_SCROLLABLE, _P_VERTICALLY_SCROLLABLE, _P_ITEM_CONTAINER_AVAILABLE, *_P_AVAILABLE.values(),
 )
 # pattern name -> (pattern id, interface)
 _PATTERNS = {
@@ -105,6 +110,10 @@ class UiaNode:
     selected: bool | None = None
     read_only: bool = False
     is_default: bool = False
+    horizontal_percent: float | None = None  # horizontal axis' content in view, None if not scrollable
+    vertical_percent: float | None = None  # vertical axis' content in view, None if not scrollable
+    item_container: bool = False  # supports ItemContainerPattern (virtualized list)
+    has_header: bool = False  # has a direct HEADER child (column headers)
 
 
 def _load_comtypes() -> tuple[Any, Any]:
@@ -199,6 +208,14 @@ class ComtypesUiaBackend:
         value = get(_P_VALUE) if "value" in patterns and not password else ""
         toggle = get(_P_TOGGLE_STATE) if "toggle" in patterns else None
         legacy = get(_P_LEGACY_STATE)
+        horizontal_percent = vertical_percent = None
+        if get(_P_SCROLL_AVAILABLE) is True:
+            size = get(_P_VERTICAL_VIEW_SIZE) if get(_P_VERTICALLY_SCROLLABLE) is True else None
+            if isinstance(size, (int, float)) and not isinstance(size, bool):
+                vertical_percent = float(size)
+            size = get(_P_HORIZONTAL_VIEW_SIZE) if get(_P_HORIZONTALLY_SCROLLABLE) is True else None
+            if isinstance(size, (int, float)) and not isinstance(size, bool):
+                horizontal_percent = float(size)
         return UiaNode(
             ref=element, control_type=control_type, name=str(get(_P_NAME) or ""),
             automation_id=str(get(_P_AUTOMATION_ID) or ""), class_name=str(get(_P_CLASS_NAME) or ""),
@@ -209,6 +226,8 @@ class ComtypesUiaBackend:
             selected=bool(get(_P_SELECTED)) if "selection_item" in patterns else None,
             read_only=bool(get(_P_READ_ONLY)) if "value" in patterns else False,
             is_default=isinstance(legacy, int) and bool(legacy & _STATE_SYSTEM_DEFAULT),
+            horizontal_percent=horizontal_percent, vertical_percent=vertical_percent,
+            item_container=bool(get(_P_ITEM_CONTAINER_AVAILABLE)),
         )
 
     def read_tree(self, hwnd: int, max_nodes: int = NODE_LIMIT) -> tuple[list[UiaNode], bool]:
@@ -225,11 +244,14 @@ class ComtypesUiaBackend:
                 break
             element = stack.pop()
             try:
-                nodes.append(self._call(lambda: self._node(element)))
+                node = self._call(lambda: self._node(element))
+                nodes.append(node)
                 children = []
                 child = self._call(lambda: walker.GetFirstChildElementBuildCache(element, cache))
                 while child:  # a NULL COM pointer is falsy
                     children.append(child)
+                    if self._clean(child.GetCachedPropertyValue(_P_CONTROL_TYPE)) == HEADER:
+                        node.has_header = True
                     if len(children) >= max_nodes or time.monotonic() > deadline:
                         truncated = True
                         break
@@ -342,8 +364,24 @@ class UiaClient:
 
     def inspect(
         self, hwnd: int, window_id: str, monitors: list[Monitor], *, seen_only: bool = True, max_elements: int = 200
-    ) -> tuple[list[Element], bool]:
+    ) -> tuple[list[Element], bool, list[tuple[str, float]]]:
         nodes, truncated = self.backend.read_tree(hwnd)
+        scrolled: list[tuple[str, float]] = []
+        for node in nodes[1:]:
+            if node.control_type not in (LIST, TREE, DATA_GRID, TABLE):
+                continue
+            sizes = [node.vertical_percent]
+            if not node.has_header:  # column headers: horizontal scrolling hides columns, not items
+                sizes.append(node.horizontal_percent)
+            sizes = [size for size in sizes if size is not None]
+            percent = min(sizes) if sizes else None
+            if percent is None or percent >= 99.9:
+                continue
+            if seen_only and (node.offscreen or node.rect is None):
+                continue
+            if not (seen_only or node.item_container):
+                continue
+            scrolled.append((" ".join(node.name.split()), percent))
         elements: list[Element] = []
         for node in nodes[1:]:  # the first node is the window itself
             role = role_of(node)
@@ -355,9 +393,9 @@ class UiaClient:
             if seen_only and (node.offscreen or node.rect is None):
                 continue
             if len(elements) >= max_elements:
-                return elements, True
+                return elements, True, scrolled
             elements.append(self._element(len(elements) + 1, node, role, window_id, monitors))
-        return elements, truncated
+        return elements, truncated, scrolled
 
     def _element(
         self, index: int, node: UiaNode, role: str, window_id: str, monitors: list[Monitor]

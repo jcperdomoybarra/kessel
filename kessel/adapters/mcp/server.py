@@ -742,7 +742,11 @@ class McpServer:
                    "screenshot only: controls were not read (kessel_inspect lists them)")
             lines.append(f"{why}; coordinate actions require delivery_mode='foreground' "
                          "(tip: combine text/submit/capture_after in one kessel_click_xy call)")
-        lines.append(f"truncated: {'true (raise max_elements)' if snap.truncated else 'false'}")
+        if snap.truncated:
+            lines.append(f"truncated: true ({snap.truncated_hint})" if snap.truncated_hint
+                         else "truncated: true (raise max_elements)")
+        else:
+            lines.append("truncated: false")
         ox, oy = origin or (0.0, 0.0)
         for e in snap.elements:
             g = e.rect.global_rect if e.rect else None
