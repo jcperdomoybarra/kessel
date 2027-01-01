@@ -4,13 +4,19 @@ import io
 import shutil
 import sys
 import types
-import importlib.util
 import unittest
 import zlib
 from unittest import mock
 
 from kessel import perception as P
 from kessel.perception import OcrLine
+
+try:  # import, not find_spec: a Pillow found on PYTHONPATH for another Python cannot load (_imaging)
+    from PIL import Image
+
+    HAVE_PIL = True
+except Exception:  # pragma: no cover
+    HAVE_PIL = False
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -131,7 +137,7 @@ class TesseractThreadTests(unittest.TestCase):
 
 
 class TesseractEnlargedTests(unittest.TestCase):
-    @unittest.skipUnless(importlib.util.find_spec("PIL"), "needs Pillow")
+    @unittest.skipUnless(HAVE_PIL, "needs Pillow")
     def test_enlarged_read_sends_a_bigger_image_and_maps_boxes_back(self):
         import io
         from PIL import Image
