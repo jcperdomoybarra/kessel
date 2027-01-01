@@ -35,6 +35,9 @@ from tests.unit.stdio_mock import (
 
 REPO = Path(__file__).resolve().parents[2]
 MCP_DIR = REPO / "kessel" / "adapters" / "mcp"
+# Isolate these tests from a live Talaria pizarra overlay: point the optional annotate socket at a
+# path that cannot exist so tools/list is deterministic regardless of the running desktop.
+MISSING_ANNOTATE_SOCKET = os.path.join(os.path.dirname(__file__), "no-such-pizarra.sock")
 SERVER = [sys.executable, "-m", "kessel.cli.main", "serve-mcp", "--driver", "tests.unit.stdio_mock:make_driver"]
 TOOL_NAMES = {
     "kessel_doctor", "kessel_windows", "kessel_run", "kessel_launch", "kessel_focus", "kessel_move",
@@ -79,10 +82,16 @@ def _opaque_driver(cls=StdioMockDriver, **kwargs):
 def _child_env() -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(REPO), env.get("PYTHONPATH"))))
+    env["KESSEL_ANNOTATE_SOCKET"] = MISSING_ANNOTATE_SOCKET
     return env
 
 
 class McpTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ, {"KESSEL_ANNOTATE_SOCKET": MISSING_ANNOTATE_SOCKET})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def make(self, driver=None, risk_mode: str = "enforce") -> McpServer:
         self.driver = driver if driver is not None else make_driver()
         self.server = McpServer(KesselEngine(self.driver, risk_guard=RiskGuard(risk_mode)))
@@ -124,6 +133,7 @@ class McpTestCase(unittest.TestCase):
 
 class ProtocolTests(McpTestCase):
     def setUp(self):
+        super().setUp()
         self.make()
 
     def test_initialize_negotiates_supported_versions(self):
