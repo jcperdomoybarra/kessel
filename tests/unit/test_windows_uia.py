@@ -868,6 +868,29 @@ class ComtypesBackendTests(unittest.TestCase):
         self.assertFalse(by_ref[plain].has_header)
         self.assertFalse(by_ref[nested].has_header)
 
+    def test_header_probe_com_error_is_ignored(self):
+        class Flaky(FakeElement):
+            def __init__(self, props, children=()):
+                super().__init__(props, children)
+                self.failed = False
+
+            def GetCachedPropertyValue(self, prop):
+                if prop == 30003 and not self.failed:  # first call is the header probe in read_tree
+                    self.failed = True
+                    error = OSError("An event was unable to invoke any of the subscribers")
+                    error.hresult = -2147220991  # EVENT_E_ALL_SUBSCRIBERS_FAILED, as comtypes raises it
+                    raise error
+                return super().GetCachedPropertyValue(prop)
+
+        header = Flaky({30003: U.HEADER, 30005: "Name"})
+        headered = FakeElement({30003: U.LIST, 30005: "Items View"}, [header])
+        root = FakeElement({30003: U.WINDOW}, [headered])
+        self.automation.ElementFromHandleBuildCache.return_value = root
+        self.automation.ControlViewWalker = FakeWalker(root)
+        nodes, _ = self.backend.read_tree(APP)
+        self.assertEqual([n.name for n in nodes], ["", "Items View", "Name"])
+        self.assertFalse({n.ref: n for n in nodes}[headered].has_header)
+
     def test_loader_failure_is_reported_not_raised(self):
         def loader():
             raise ImportError("No module named 'comtypes'")
