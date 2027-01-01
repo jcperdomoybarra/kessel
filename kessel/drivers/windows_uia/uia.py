@@ -250,8 +250,11 @@ class ComtypesUiaBackend:
                 child = self._call(lambda: walker.GetFirstChildElementBuildCache(element, cache))
                 while child:  # a NULL COM pointer is falsy
                     children.append(child)
-                    if self._clean(child.GetCachedPropertyValue(_P_CONTROL_TYPE)) == HEADER:
-                        node.has_header = True
+                    try:  # a transient COM error probing this child must not lose the subtree
+                        if self._clean(self._call(lambda: child.GetCachedPropertyValue(_P_CONTROL_TYPE))) == HEADER:
+                            node.has_header = True
+                    except UiaError:
+                        pass
                     if len(children) >= max_nodes or time.monotonic() > deadline:
                         truncated = True
                         break
