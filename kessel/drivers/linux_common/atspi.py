@@ -60,6 +60,16 @@ ROLE_POPUP_MENU = 41
 ROLE_MENU, ROLE_MENU_BAR = 33, 34
 ROLE_FILE_CHOOSER = 19
 ROLE_DOCUMENT_TEXT = 94
+ROLE_DOCUMENT_FRAME = 82      # browser / web document container
+ROLE_DOCUMENT_WEB = 95        # Chromium web document (AT-SPI role id)
+ROLE_PARAGRAPH = 73
+ROLE_HEADING = 83
+PAGE_TEXT_ROLES = frozenset({ROLE_STATIC, ROLE_PARAGRAPH, ROLE_HEADING})
+WEB_DOCUMENT_ROLES = frozenset({ROLE_DOCUMENT_WEB, ROLE_DOCUMENT_FRAME})
+WEB_TOOLKITS = frozenset({
+    "chromium", "chrome", "google chrome", "google-chrome", "brave", "brave-browser",
+    "msedge", "microsoft edge", "microsoft-edge", "edge",
+})
 ROLE_SHEETS = 92  # LibreOffice Calc: the container of its sheet tables
 _CALC_ADDR = re.compile(r"^[A-Z]{1,3}[1-9]\d*$")  # Calc names every cell by its coordinate (even blank ones)
 ROLE_TABLE_CELL = 56
@@ -2290,9 +2300,20 @@ class AtspiClient:
                 found.extend(texts)
         return found, False
 
+    def _page_matches(self, obj, roles, end: float) -> list:
+        """Objects matching ``roles`` under ``obj`` (best effort: [] when the collection query fails)."""
+        got = self.call(obj, A + "Collection", "GetMatches", self._rule(True, roles, MAX_PAGE_TEXTS),
+                        ms=_left_ms(end))
+        return [tuple(o) for o in got[0]] if got and got[0] else []
+
     def page_texts(self, window: Window) -> list[str]:
         """The visible runs of text of a web page in ``window``, which the control read leaves out; [] in other
-        applications, which are asked only once."""
+        applications, which are asked only once.
+
+        Chromium-family browsers expose the page as a DOCUMENT_WEB / DOCUMENT_FRAME subtree with paragraph,
+        heading and static-text children. They are read without touching the page or enabling renderer
+        accessibility; non-browser apps are rejected after the single cached toolkit probe.
+        """
         ident = (window.id, window.pid)
         if ident in self._not_web:
             return []
@@ -2303,12 +2324,26 @@ class AtspiClient:
             if obj is None:
                 return []
             toolkit = self.call((obj[0], ROOT[1]), *self.prop("ToolkitName", A + "Application"), ms=_left_ms(end))
-            if str(toolkit[0]) != "Chromium":
+            tool = str(toolkit[0]).strip().casefold() if toolkit else ""
+            if tool not in WEB_TOOLKITS:
                 self._not_web.add(ident)
                 return []
-            got = self.call(obj, A + "Collection", "GetMatches", self._rule(True, (ROLE_STATIC,), MAX_PAGE_TEXTS),
-                            ms=_left_ms(end))
-            objs = [tuple(o) for o in got[0]]
+            # Prefer the web document subtree when the browser exposes it; fall back to the window itself.
+            docs = self._page_matches(obj, WEB_DOCUMENT_ROLES, end)
+            seen_objs: set = set()
+            objs: list = []
+            for container in docs:
+                for o in self._page_matches(container, PAGE_TEXT_ROLES, end):
+                    if o not in seen_objs:
+                        seen_objs.add(o)
+                        objs.append(o)
+            if not objs:
+                for o in self._page_matches(obj, PAGE_TEXT_ROLES, end):
+                    if o not in seen_objs:
+                        seen_objs.add(o)
+                        objs.append(o)
+            if not objs:
+                return []
             ext_arg = GLib.Variant("(u)", (1,))
             got = self.many([*(c for o in objs for c in ((o, *self.prop("Name")),
                                                          (o, A + "Component", "GetExtents", ext_arg))),
@@ -2319,11 +2354,16 @@ class AtspiClient:
             return []
         wx, wy, ww, wh = got[-1][0]
         texts = []
+        seen_texts: set = set()
         for name, ext in zip(got[:-1:2], got[1:-1:2]):
             if name and ext:
                 x, y, w, h = ext[0]  # 1x1: text for screen readers only
                 if w > 1 and h > 1 and x < wx + ww and wx < x + w and y < wy + wh and wy < y + h:
-                    texts.append(str(name[0]))
+                    text = str(name[0]).strip()
+                    key = (text, (x, y, w, h))
+                    if text and key not in seen_texts:
+                        seen_texts.add(key)
+                        texts.append(text)
         return texts
 
     def _labels(self, obj, end: float) -> list:
