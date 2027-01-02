@@ -52,7 +52,8 @@ PAGE_TEXT_TYPES = frozenset({TEXT, HYPERLINK})
 _STATE_SYSTEM_DEFAULT = 0x100
 _CONTAINER_TYPES = frozenset({LIST, TREE, DATA_GRID, TABLE})
 _HEADER_PARENT_TYPES = _CONTAINER_TYPES
-_TREE_SCOPE_CHILDREN = 2      # UIA TreeScope_Children (also used by FindAll/FindFirstBuildCache)
+_TREE_SCOPE_CHILDREN = 2
+_TREE_SCOPE_SUBTREE = 4      # UIA TreeScope_Children (also used by FindAll/FindFirstBuildCache)
 _OFFSCREEN_RUN_LIMIT = 2      # consecutive offscreen siblings after the viewport -> stop walking
 
 # property ids
@@ -261,16 +262,16 @@ class ComtypesUiaBackend:
         except (AttributeError, TypeError, UiaError):
             return None
 
-    def _find_all_children(
-        self, element: Any, cache: Any, condition: Any, limit: int | None = None
+    def _find_all_scope(
+        self, element: Any, scope: int, cache: Any, condition: Any, limit: int | None = None
     ) -> tuple[list[Any], int] | None:
-        """One UIA call for the matching direct children, or None when FindAll is unavailable."""
+        """One UIA call for matching elements in ``scope``, or None when FindAll is unavailable."""
         try:
             find = element.FindAllBuildCache
         except AttributeError:
             return None
         try:
-            found = self._call(lambda: find(_TREE_SCOPE_CHILDREN, condition, cache))
+            found = self._call(lambda: find(scope, condition, cache))
             if found is None:
                 return [], 0
 
@@ -294,6 +295,27 @@ class ComtypesUiaBackend:
                 raise
             return None
         except (AttributeError, TypeError):
+            return None
+
+    def _find_all_children(
+        self, element: Any, cache: Any, condition: Any, limit: int | None = None
+    ) -> tuple[list[Any], int] | None:
+        """One UIA call for the matching direct children, or None when FindAll is unavailable."""
+        return self._find_all_scope(element, _TREE_SCOPE_CHILDREN, cache, condition, limit)
+
+    def _try_subtree_visible_condition(self, automation: Any) -> Any:
+        """AndCondition(ControlViewCondition, IsOffscreen=False) for a 1-call visible subtree read."""
+        try:
+            ctrl = automation.ControlViewCondition
+            create_prop = automation.CreatePropertyCondition
+            create_and = automation.CreateAndCondition
+            if ctrl is None:
+                return None
+            vis = self._call(lambda: create_prop(_P_OFFSCREEN, False))
+            if vis is None:
+                return None
+            return self._call(lambda: create_and(ctrl, vis))
+        except (AttributeError, TypeError, UiaError):
             return None
 
     def _has_hidden_child(self, element: Any, cache: Any, condition: Any) -> bool:
@@ -346,6 +368,39 @@ class ComtypesUiaBackend:
             node_budget = min(max_nodes, max(1, int(max_elements)) + MAX_STATIC_LABELS + 32)
         else:
             node_budget = max_nodes
+        # Fast 1-COM-call path for visible reads: avoids walking hundreds of chrome/list nodes over IPC.
+        if seen_only and (sub_cond := self._try_subtree_visible_condition(automation)) is not None:
+            sub_res = self._find_all_scope(root, _TREE_SCOPE_SUBTREE, cache, sub_cond, max(0, node_budget - 1))
+            if sub_res is not None and sub_res[0]:
+                found_els, total = sub_res
+                root_node = self._call(lambda: self._node(root))
+                sub_nodes: list[UiaNode] = [root_node]
+                sub_truncated = total > len(found_els)
+                last_container: UiaNode | None = (
+                    root_node if root_node.control_type in _HEADER_PARENT_TYPES or root_node.item_container else None
+                )
+                for el in found_els:
+                    if time.monotonic() > deadline:
+                        sub_truncated = True
+                        break
+                    try:
+                        n = self._call(lambda el=el: self._node(el))
+                    except UiaError as e:
+                        if e.kind == "timeout":
+                            raise
+                        continue
+                    sub_nodes.append(n)
+                    if n.control_type == HEADER and last_container is not None:
+                        last_container.has_header = True
+                    elif n.control_type in _HEADER_PARENT_TYPES or n.item_container:
+                        last_container = n
+                if any(
+                    (n.vertical_percent is not None and n.vertical_percent < 99.9)
+                    or (not n.has_header and n.horizontal_percent is not None and n.horizontal_percent < 99.9)
+                    for n in sub_nodes
+                ):
+                    sub_truncated = True
+                return sub_nodes, sub_truncated
         visible_condition = hidden_condition = None
         conditions_ready = False
         while stack:
