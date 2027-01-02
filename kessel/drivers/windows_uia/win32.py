@@ -192,6 +192,27 @@ class Win32Api:
     def foreground_window(self) -> int:
         return int(self._load()[0].GetForegroundWindow() or 0)
 
+    def wait_input_idle(self, pid: int, timeout_s: float = 0.0) -> bool:
+        """True once the process is waiting for input again (its pending click/key has been handled).
+
+        ``timeout_s`` bounds the wait; 0 only tests whether it is idle right now. A process we cannot open or
+        that has no message queue is reported as idle so callers do not pay a blind timeout.
+        """
+        if pid <= 0:
+            return True
+        try:
+            u, _, k, _ = self._load()
+        except Win32Error:
+            return True
+        handle = k.OpenProcess(0x00100000 | 0x0400, False, pid)  # SYNCHRONIZE | PROCESS_QUERY_INFORMATION
+        if not handle:
+            return True
+        try:
+            result = u.WaitForInputIdle(handle, max(0, int(timeout_s * 1000)))
+            return result == 0  # WAIT_OBJECT_0; WAIT_TIMEOUT / WAIT_FAILED mean not known idle
+        finally:
+            k.CloseHandle(handle)
+
     def set_foreground(self, hwnd: int) -> None:
         """Best effort: Windows may refuse, so callers check :meth:`foreground_window`."""
         u, _, k, _ = self._load()
@@ -346,6 +367,7 @@ def _declare(u, g, k, d) -> None:
             "GetAncestor": (hwnd, [hwnd, wintypes.UINT]),
             "WindowFromPoint": (hwnd, [wintypes.POINT]),
             "GetForegroundWindow": (hwnd, []),
+            "WaitForInputIdle": (dword, [handle, dword]),
             "SetForegroundWindow": (boolean, [hwnd]),
             "BringWindowToTop": (boolean, [hwnd]),
             "ShowWindow": (boolean, [hwnd, ctypes.c_int]),

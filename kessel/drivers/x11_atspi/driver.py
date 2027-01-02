@@ -84,6 +84,25 @@ class X11AtspiDriver(OSDriver):
         if window.pid > 0:
             self.atspi.window_titles({window.pid})
 
+    def windows_settled(self, window_id: str) -> bool:
+        """False while the application has opened or closed a window that X does not show so yet (same
+        contract as Hyprland: an application that does not answer AT-SPI is taken as settled)."""
+        try:
+            windows = self.x11.list_windows()
+        except X11Error:
+            return True
+        pid = next((w.pid for w in windows if w.id == window_id), 0)
+        if pid <= 0:
+            return True
+        titles_fn = getattr(self.atspi, "window_titles", None)
+        if not callable(titles_fn):
+            return True
+        try:
+            titles = titles_fn({pid}).get(pid)
+        except Exception:
+            return True
+        return titles is None or len(titles) == sum(w.pid == pid for w in windows)
+
     def completion_popups(self, window: Window) -> list[tuple[int, int, int, int]]:
         try:
             return self.x11.completion_popups(window.id)
