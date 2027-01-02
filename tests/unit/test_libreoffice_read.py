@@ -175,8 +175,10 @@ class SheetsAndFilesTest(unittest.TestCase):
         sheet = (TABLE, "Hoja1", WIN, {"count": 1 << 30})
         client = Office(FRAME, "Demo", WIN, (SHEETS, "Demo", WIN, sheet), (BUTTON, "Suma", (5, 60, 30, 30)))
         self.assertEqual(client.lines(), [("button", "Suma")])
-        self.assertLessEqual({m for m, role in client.asked if role == TABLE}, 
-                             {"Get", "GetRole", "GetState", "GetExtents"})  # as any other node
+        table_methods = {m for m, role in client.asked if role == TABLE}
+        self.assertLessEqual(table_methods, {"Get", "GetRole", "GetState", "GetExtents", "GetAccessibleAtPoint"})
+        self.assertNotIn("GetChildren", table_methods)  # never: it hangs LibreOffice
+        self.assertNotIn("GetMatches", table_methods)
 
 
 if __name__ == "__main__":
