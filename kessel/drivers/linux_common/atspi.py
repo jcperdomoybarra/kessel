@@ -59,6 +59,7 @@ ROLE_POPUP_MENU = 41
 ROLE_MENU, ROLE_MENU_BAR = 33, 34
 ROLE_FILE_CHOOSER = 19
 ROLE_DOCUMENT_TEXT = 94
+ROLE_SHEETS = 92  # LibreOffice Calc: the container of its sheet tables
 ROLE_TABLE_CELL = 56
 ROLE_PANEL, ROLE_SCROLL_PANE, ROLE_IMAGE = 39, 49, 27
 GTK4_MAX_NODES = 6000          # of a GTK 4 window: it is all containers, a calendar has 2000; BUDGET bounds the time
@@ -345,6 +346,8 @@ class AtspiClient:
         self.bulk_cut = False  # the last _collect hit its cap of cells / icons
         self.doc_text: set = set()  # what the last read found inside a document
         self.cell_of: dict = {}  # cell -> its table or the cell it is inside of, where the last read knows it
+        self._cell_labels: dict = {}  # Calc cell -> label from its text or value when it has no name
+        self._cell_text_named: set = set()  # of those, the ones whose label came from Text
         self.up: dict = {}  # object -> parent, where the last read found it out
         self.origin = None  # where the window is, if the last read took its controls' places from the screen (Qt)
         self.csd = None  # _GTK_FRAME_EXTENTS of the window being read, where the driver knows them
@@ -865,9 +868,12 @@ class AtspiClient:
         self.cell_of.update({tuple(k): c for c in cells if inside[c] for k in inside[c][0]})
         return [o for c in cells for o in (c, *(tuple(k) for k in (inside[c][0] if inside[c] else [])))]
 
-    def _cells_in_view(self, obj, tables: list, max_bulk: int, end: float) -> dict:
+    def _cells_in_view(self, obj, tables: list, max_bulk: int, end: float, *, content_only: bool = False) -> dict:
         """``{table: [(cell, (row, column))]}`` under each table's box, by hit testing: no table is ever
-        asked for its children."""
+        asked for its children. ``content_only`` keeps only cells whose name, text or value is not blank
+        (LibreOffice Calc sheets have a cell for every point of the visible grid)."""
+        if max_bulk <= 0 or time.perf_counter() >= end:
+            return {}
         ext_arg = GLib.Variant("(u)", (1,))
         boxes = self._ask([obj, *tables], A + "Component", "GetExtents", ext_arg, end=end)
         if boxes[obj] and boxes[obj][0] and len(boxes[obj][0]) == 4:
@@ -876,6 +882,8 @@ class AtspiClient:
 
         seen, total = {}, 0
         for table in tables:
+            if time.perf_counter() >= end or total >= max_bulk:
+                break
             if not boxes[table] or not boxes[table][0] or len(boxes[table][0]) != 4:
                 continue
             box = tuple(boxes[table][0])
@@ -892,6 +900,10 @@ class AtspiClient:
             cache: dict = {}
 
             def probe(points):
+                if not points:
+                    return []
+                if time.perf_counter() >= end:
+                    return [None] * len(points)
                 todo = [pt for pt in points if pt not in cache]
                 if todo:
                     hits = self.many(
@@ -903,16 +915,65 @@ class AtspiClient:
                         cache[pt] = tuple(h[0]) if h and not h[0][1].endswith("/null") else None
                 return [cache[p] for p in points]
 
+            def sparse_hits() -> list:
+                """Cells of a sparse viewport where a blank cell is not even hit-tested: find one, take
+                its size as the cell pitch, then sample the visible box on that grid."""
+                xs = [x + 2, x + w // 2, x + w - 2]
+                ys = [y + 2, y + h // 2, y + h - 2]
+                refs = []
+                for ref in probe([(px, py) for py in ys for px in xs]):
+                    if ref and ref not in refs:
+                        refs.append(ref)
+                if not refs:
+                    xs = [*range(x + 2, max(x + 3, x + w - 2), 16), x + w - 2]
+                    ys = [*range(y + 2, max(y + 3, y + h - 2), 16), y + h - 2]
+                    pts = [(px, py) for py in ys for px in xs]
+                    if len(pts) > SAMPLE_POINTS:
+                        factor = (len(pts) / SAMPLE_POINTS) ** 0.5
+                        step = max(16, int(16 * factor))
+                        xs = [*range(x + 2, max(x + 3, x + w - 2), step), x + w - 2]
+                        ys = [*range(y + 2, max(y + 3, y + h - 2), step), y + h - 2]
+                        pts = [(px, py) for py in ys for px in xs]
+                    for ref in probe(pts):
+                        if ref and ref not in refs:
+                            refs.append(ref)
+                if not refs or time.perf_counter() >= end:
+                    return refs
+                ext = self._ask([refs[0]], A + "Component", "GetExtents", ext_arg, end=end).get(refs[0])
+                if ext and ext[0] and len(ext[0]) == 4 and ext[0][2] > 0 and ext[0][3] > 0:
+                    sx = max(8, int(ext[0][2] * 0.8))
+                    sy = max(8, int(ext[0][3] * 0.8))
+                    xs = [*range(x + 2, max(x + 3, x + w - 2), sx), x + w - 2]
+                    ys = [*range(y + 2, max(y + 3, y + h - 2), sy), y + h - 2]
+                    pts = [(px, py) for py in ys for px in xs]
+                    if len(pts) > SAMPLE_POINTS:
+                        factor = (len(pts) / SAMPLE_POINTS) ** 0.5
+                        xs = xs[:: max(1, round(factor))]
+                        ys = ys[:: max(1, round(factor))]
+                        pts = [(px, py) for py in ys for px in xs]
+                    for ref in probe(pts):
+                        if ref and ref not in refs:
+                            refs.append(ref)
+                return refs
+
             # Vertical: find the top and bottom visible rows.
             v_points = [(x + 2, yy) for yy in [y + 1, y + (h // 4), y + (h // 2), y + (3 * h // 4), y + h - 2]]
             v_hits = probe(v_points)
+            sparse = False
             if not any(v_hits):
-                dense_y = [*range(y + 1, y + h - 2, 8), y + h - 2]
-                v_points = [(x + 2, yy) for yy in dense_y]
-                v_hits = probe(v_points)
-                if not any(v_hits):
-                    continue
-                cols_hits = [(yy, ref) for (px, yy), ref in zip(v_points, v_hits) if ref]
+                if content_only:
+                    refs = sparse_hits()
+                    if not refs:
+                        continue
+                    cols_hits = [(y, ref) for ref in refs]
+                    sparse = True
+                else:
+                    dense_y = [*range(y + 1, y + h - 2, 8), y + h - 2]
+                    v_points = [(x + 2, yy) for yy in dense_y]
+                    v_hits = probe(v_points)
+                    if not any(v_hits):
+                        continue
+                    cols_hits = [(yy, ref) for (px, yy), ref in zip(v_points, v_hits) if ref]
             else:
                 first_i = next(i for i, h in enumerate(v_hits) if h)
                 last_i = max(i for i, h in enumerate(v_hits) if h)
@@ -940,47 +1001,50 @@ class AtspiClient:
                                                           probe([(x + 2, top_hi), (x + 2, bot_lo)])) if ref]
             if not cols_hits:
                 continue
-            probe_y = cols_hits[0][0]
+            if not sparse:
+                probe_y = cols_hits[0][0]
 
-            # Horizontal: find the leftmost and rightmost visible columns on a visible row.
-            h_points = [(xx, probe_y) for xx in [x + 2, x + (w // 4), x + (w // 2), x + (3 * w // 4), x + w - 2]]
-            h_hits = probe(h_points)
-            if any(h_hits):
-                first_i = next(i for i, h in enumerate(h_hits) if h)
-                last_i = max(i for i, h in enumerate(h_hits) if h)
-                left_hi = h_points[first_i][0]
-                if first_i > 0:
-                    lo_x, hi_x = h_points[first_i - 1][0], h_points[first_i][0]
-                    while hi_x - lo_x > 1:
-                        mid = (lo_x + hi_x) // 2
-                        if probe([(mid, probe_y)])[0]:
-                            hi_x = mid
-                        else:
-                            lo_x = mid
-                    left_hi = hi_x
-                right_lo = h_points[last_i][0]
-                if last_i < len(h_points) - 1:
-                    lo_x, hi_x = h_points[last_i][0], h_points[last_i + 1][0]
-                    while hi_x - lo_x > 1:
-                        mid = (lo_x + hi_x) // 2
-                        if probe([(mid, probe_y)])[0]:
-                            lo_x = mid
-                        else:
-                            hi_x = mid
-                    right_lo = lo_x
-                for px in (left_hi, right_lo):
-                    ref = probe([(px, probe_y)])[0]
-                    if ref:
-                        cols_hits.append((probe_y, ref))
-            else:
-                dense_x = [*range(x + 2, x + w - 2, 16), x + w - 2]
-                h_points = [(xx, probe_y) for xx in dense_x]
+                # Horizontal: find the leftmost and rightmost visible columns on a visible row.
+                h_points = [(xx, probe_y) for xx in [x + 2, x + (w // 4), x + (w // 2), x + (3 * w // 4), x + w - 2]]
                 h_hits = probe(h_points)
-                for (px, py), ref in zip(h_points, h_hits):
-                    if ref:
-                        cols_hits.append((py, ref))
+                if any(h_hits):
+                    first_i = next(i for i, h in enumerate(h_hits) if h)
+                    last_i = max(i for i, h in enumerate(h_hits) if h)
+                    left_hi = h_points[first_i][0]
+                    if first_i > 0:
+                        lo_x, hi_x = h_points[first_i - 1][0], h_points[first_i][0]
+                        while hi_x - lo_x > 1:
+                            mid = (lo_x + hi_x) // 2
+                            if probe([(mid, probe_y)])[0]:
+                                hi_x = mid
+                            else:
+                                lo_x = mid
+                        left_hi = hi_x
+                    right_lo = h_points[last_i][0]
+                    if last_i < len(h_points) - 1:
+                        lo_x, hi_x = h_points[last_i][0], h_points[last_i + 1][0]
+                        while hi_x - lo_x > 1:
+                            mid = (lo_x + hi_x) // 2
+                            if probe([(mid, probe_y)])[0]:
+                                lo_x = mid
+                            else:
+                                hi_x = mid
+                        right_lo = lo_x
+                    for px in (left_hi, right_lo):
+                        ref = probe([(px, probe_y)])[0]
+                        if ref:
+                            cols_hits.append((probe_y, ref))
+                else:
+                    dense_x = [*range(x + 2, x + w - 2, 16), x + w - 2]
+                    h_points = [(xx, probe_y) for xx in dense_x]
+                    h_hits = probe(h_points)
+                    for (px, py), ref in zip(h_points, h_hits):
+                        if ref:
+                            cols_hits.append((py, ref))
 
             refs = list(dict.fromkeys(ref for _, ref in cols_hits))
+            if not refs or time.perf_counter() >= end:
+                break
             where = self._ask(refs, *self.prop("Position", A + "TableCell"), end=end)
             hit_cells = {}
             for ref, w_rc in where.items():
@@ -991,20 +1055,81 @@ class AtspiClient:
             rows = [rc[0] for rc in hit_cells]
             cols = [rc[1] for rc in hit_cells]
             wanted = [(r, c) for r in range(min(rows), max(rows) + 1) for c in range(min(cols), max(cols) + 1)]
-            wanted = wanted[: max(0, max_bulk - total)]
-            missing = [rc for rc in wanted if rc not in hit_cells]
-            got = self.many(
-                [(table, A + "Table", "GetAccessibleAt", GLib.Variant("(ii)", rc)) for rc in missing],
-                ms=_left_ms(end))
-            for g, rc in zip(got, missing):
-                if g and not g[0][1].endswith("/null"):
-                    hit_cells[rc] = tuple(g[0])
-            here = [(hit_cells[rc], rc) for rc in wanted if rc in hit_cells]
+            here = []
+            if content_only:
+                # Blank cells are not kept, so they must neither count against max_bulk nor hide the
+                # populated ones after them. Bounded by end and a few times max_bulk of candidates.
+                wanted = wanted[: max_bulk * 4]
+                step = max(1, min(100, max_bulk))
+                for start in range(0, len(wanted), step):
+                    if total + len(here) >= max_bulk or time.perf_counter() >= end:
+                        break
+                    chunk = wanted[start:start + step]
+                    missing = [rc for rc in chunk if rc not in hit_cells]
+                    if missing and time.perf_counter() < end:
+                        got = self.many(
+                            [(table, A + "Table", "GetAccessibleAt", GLib.Variant("(ii)", rc)) for rc in missing],
+                            ms=_left_ms(end))
+                        for g, rc in zip(got, missing):
+                            if g and not g[0][1].endswith("/null"):
+                                hit_cells[rc] = tuple(g[0])
+                    cand = [(hit_cells[rc], rc) for rc in chunk if rc in hit_cells]
+                    if cand:
+                        known = {c for c, _ in here}
+                        here += [item for item in self._populated_cells(cand, end) if item[0] not in known]
+                here = here[: max(0, max_bulk - total)]
+            else:
+                wanted = wanted[: max(0, max_bulk - total)]
+                missing = [rc for rc in wanted if rc not in hit_cells]
+                if missing and time.perf_counter() < end:
+                    got = self.many(
+                        [(table, A + "Table", "GetAccessibleAt", GLib.Variant("(ii)", rc)) for rc in missing],
+                        ms=_left_ms(end))
+                    for g, rc in zip(got, missing):
+                        if g and not g[0][1].endswith("/null"):
+                            hit_cells[rc] = tuple(g[0])
+                here = [(hit_cells[rc], rc) for rc in wanted if rc in hit_cells]
             if here:
                 seen[table] = here
                 self.cell_of.update({c: table for c, _ in here})
                 total += len(here)
         return seen
+
+    def _populated_cells(self, cells: list, end: float) -> list:
+        """The cells among ``cells`` whose accessible name, text or value is not blank. A nameless cell
+        whose content is in Text or Value is given that content as its label so it is not dropped later."""
+        objs = list(dict.fromkeys(c for c, _ in cells))
+        if not objs:
+            return []
+        keep: set = set()
+        if time.perf_counter() < end:
+            names = self._ask(objs, *self.prop("Name"), end=end)
+            for o, r in names.items():
+                if r and str(r[0] or "").strip():
+                    keep.add(o)
+        bare = [o for o in objs if o not in keep]
+        if bare and time.perf_counter() < end:
+            try:
+                texts = self._texts(bare, end)
+            except Exception:
+                texts = [""] * len(bare)
+            for o, text in zip(bare, texts):
+                text = " ".join(str(text or "").split())
+                if text:
+                    keep.add(o)
+                    self._cell_labels[o] = text[:120]
+                    self._cell_text_named.add(o)
+        bare = [o for o in objs if o not in keep]
+        if bare and time.perf_counter() < end:
+            try:
+                vals = self._ask(bare, *self.prop("CurrentValue", A + "Value"), end=end)
+            except Exception:
+                vals = {}
+            for o, v in vals.items():
+                if v and v[0] is not None and str(v[0]).strip():
+                    keep.add(o)
+                    self._cell_labels[o] = str(v[0]).strip()[:120]
+        return [(c, rc) for c, rc in cells if c in keep]
 
     def _sample_view(self, obj, view, max_bulk: int, end: float) -> list:
         """Items of a huge icon view or list box on screen, by hit testing inside its box. No child list is
@@ -1068,6 +1193,46 @@ class AtspiClient:
         self.up.update({o: view for o in items})
         return items[:max_bulk]
 
+    def _calc_cells(self, obj, closed: list, max_bulk: int, end: float) -> list:
+        """Visible populated cells of LibreOffice Calc sheets, by viewport hit testing only. Never asks a
+        sheet for its children or its matches, and leaves tables inside a Writer document alone."""
+
+        def in_sheets(o) -> bool:
+            seen = set()
+            while o not in seen:
+                seen.add(o)
+                up = self.up.get(o)
+                if up is None:
+                    return False
+                if up in self.doc_text:
+                    return False
+                if self._known_roles.get(up) == ROLE_SHEETS:
+                    return True
+                o = up
+            return False
+
+        tables = [o for o in dict.fromkeys(closed)
+                  if self._known_roles.get(o) == ROLE_TABLE and o not in self.doc_text and in_sheets(o)]
+        if not tables or time.perf_counter() >= end:
+            return []
+        seen = self._cells_in_view(obj, tables, max_bulk, end, content_only=True)
+        if not seen:
+            return []
+        if time.perf_counter() < end:
+            try:
+                sizes = self.many(
+                    [(t, *self.prop(n, A + "Table")) for t in seen for n in ("NRows", "NColumns")],
+                    ms=_left_ms(end),
+                )
+            except Exception:
+                sizes = []
+            for t, rows, cols in zip(seen, sizes[::2], sizes[1::2]):
+                if rows and cols and rows[0] * cols[0] > len(seen.get(t, ())):
+                    self.bulk_cut = True  # there is more than the cells on screen
+        else:
+            self.bulk_cut = True
+        return [c for here in seen.values() for c, _ in here]
+
     def _closed_tables(self, obj, closed: list, max_bulk: int, end: float) -> list:
         """What the careful walk did not open, where it is a table: its column headers and the cells on
         screen, both asked for one by one. Huge icon views and list boxes are sampled the same way."""
@@ -1114,7 +1279,8 @@ class AtspiClient:
     ) -> list[tuple[str, str]]:
         """Check child count, role and SHOWING before descending; never lists the children of tables, wide
         or hidden nodes. A table is read by hit testing instead, except in CAREFUL_APPS outside their file
-        dialogs (GTK's own). Those apps publish some 700 items of closed menus, which are not opened either."""
+        dialogs (GTK's own): there only Calc sheets outside a Writer document are hit-tested, for populated
+        cells only. Those apps publish some 700 items of closed menus, which are not opened either."""
         frontier, visited, found, hidden, closed = [obj], {obj}, [], set(), []
         office = app.casefold().startswith(CAREFUL_APPS)
         parent, bars, file_dialog = {}, [], False
@@ -1180,8 +1346,8 @@ class AtspiClient:
         if office and len(bars) > 1:
             hidden |= self._ghost_bar(bars, parent, end)
         found = [o for o in found if o not in hidden]
-        if office and not file_dialog:  # a sheet is not even asked what it is
-            return found
+        if office and not file_dialog:  # a sheet is only hit-tested for populated cells, never walked
+            return found + self._calc_cells(obj, closed, max_bulk, end)
         return found + self._closed_tables(obj, closed, max_bulk, end)
 
     def _ghost_bar(self, bars: list, parent: dict, end: float) -> set:
@@ -1282,6 +1448,7 @@ class AtspiClient:
             self._connect()
             self.gave_up.clear()
             self.doc_text, self.cell_of, self.up, self.origin = set(), {}, {}, None
+            self._cell_labels, self._cell_text_named = {}, set()
             self._known_roles, self._known_states = {}, {}
             self._boxes, self._wide_views, self._window = {}, set(), None
             self.csd = csd
@@ -1382,7 +1549,10 @@ class AtspiClient:
                 continue
             if in_doc and rid in BULK_ROLES:  # the cells of a text table: their paragraphs say it all
                 continue
-            raw.append([str(name_r[0] or "").strip()[:120], rid, ext, "", o])
+            label = str(name_r[0] or "").strip()[:120]
+            if not label and o in self._cell_labels:
+                label = self._cell_labels[o]
+            raw.append([label, rid, ext, "", o])
 
         if seen_only:
             raw = [r for r in raw if not self._nowhere(r)]
@@ -1396,7 +1566,7 @@ class AtspiClient:
             raw = self._drop_scrolled_out(raw, win_ext, end)
         # only now: a table brings many cells that are dropped
         states = {**known, **self._states([r[4] for r in raw if r[4] not in known], end)}
-        captioned = self._name_from_text(raw, end)
+        captioned = self._name_from_text(raw, end) | (self._cell_text_named & {r[4] for r in raw})
         whole = self.walked or should_walk_carefully(app, self.heavy) or bool(self._wide_views)  # labels already read
         named = self._name_unnamed(raw, states, obj, labels if (whole or labels) else None, end)
         extra: dict = {} if self.tree else self._name_rows(raw, states, end, obj)
@@ -1687,7 +1857,7 @@ class AtspiClient:
     def _texts(self, objs: list, end: float, limit: int = 120) -> list[str]:
         """First ``limit`` characters of each object's Text interface ("" without one), in parallel."""
         out = [""] * len(objs)
-        if not objs:
+        if not objs or time.perf_counter() >= end:
             return out
         lens = self.many([(o, *self.prop("CharacterCount", A + "Text")) for o in objs], ms=_left_ms(end))
         reads, idxs = [], []
@@ -1696,9 +1866,10 @@ class AtspiClient:
             if cnt > 0:
                 reads.append((objs[i], A + "Text", "GetText", GLib.Variant("(ii)", (0, min(cnt, limit)))))
                 idxs.append(i)
-        for i, val in zip(idxs, self.many(reads, ms=_left_ms(end))):
-            if val and val[0]:
-                out[i] = str(val[0])
+        if reads and time.perf_counter() < end:
+            for i, val in zip(idxs, self.many(reads, ms=_left_ms(end))):
+                if val and val[0]:
+                    out[i] = str(val[0])
         return out
 
     def _read_paragraphs(self, raw: list, snap: Snapshot, end: float) -> list:
