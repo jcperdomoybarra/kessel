@@ -45,6 +45,9 @@ PRESS_PATTERNS = frozenset({"invoke", "toggle", "selection_item"})
 LABEL_LIMIT, VALUE_LIMIT, NODE_LIMIT, WALK_DEADLINE = 120, 500, 4000, 5.0
 MAX_STATIC_LABELS = 20        # read-only Text controls after the actionable controls, at most
 STATIC_MIN_ROOM = 5           # still keep a few on a window with no controls (a status display)
+MAX_PAGE_TEXTS = 1500         # runs of page text read from a browser document, at most
+PAGE_TEXT_CHARS = 120_000     # total characters read from one document
+PAGE_TEXT_TYPES = frozenset({TEXT, HYPERLINK})
 _STATE_SYSTEM_DEFAULT = 0x100
 
 # property ids
@@ -322,6 +325,10 @@ class ComtypesUiaBackend:
         except UiaError as e:
             if e.kind != "not_supported":
                 raise
+        return self.read_text(ref)
+
+    def read_text(self, ref: Any) -> str:
+        """The text of a control through TextPattern (all of it for a browser document)."""
         document = self._pattern(ref, "text")
         return self._call(lambda: str(document.DocumentRange.GetText(-1) or ""))
 
@@ -465,6 +472,78 @@ class UiaClient:
         if node.name != element.attributes.get("name"):
             return False, f"its name changed to {node.name!r}"
         return True, ""
+
+    def _document_text(self, node: UiaNode) -> str:
+        """Text of a Document node through TextPattern (or a backend's get_value fallback)."""
+        for name in ("read_text", "get_text", "get_value"):
+            fn = getattr(self.backend, name, None)
+            if not callable(fn):
+                continue
+            try:
+                text = fn(node.ref)
+            except Exception:
+                continue
+            if isinstance(text, str) and text.strip():
+                return text
+        if isinstance(node.value, str) and node.value.strip():
+            return node.value
+        return ""
+
+    @staticmethod
+    def _in_bounds(rect: tuple[float, float, float, float], bounds: tuple[float, float, float, float]) -> bool:
+        x, y, w, h = rect
+        bx, by, bw, bh = bounds
+        return w > 1 and h > 1 and x < bx + bw and bx < x + w and y < by + bh and by < y + h
+
+    def page_texts(self, hwnd: int, *, bounds: tuple[float, float, float, float] | None = None) -> list[str]:
+        """Visible page text exposed by a browser's Document node, without CDP or OCR.
+
+        Chromium, Edge and Brave on Windows expose a DOCUMENT (control type 50030) node even without a
+        debugging connection. Its TextPattern answers with the page text; when a backend cannot read the
+        pattern, the visible Text/Hyperlink children of the document subtree are used instead.
+        """
+        try:
+            nodes, _ = self.backend.read_tree(hwnd)
+        except Exception:  # page text is optional: a failed UIA read just means none
+            return []
+        docs = [i for i, node in enumerate(nodes) if node.control_type == DOCUMENT]
+        if not docs:
+            return []
+        out: list[str] = []
+        seen: set[str] = set()
+
+        def add(text: str) -> None:
+            norm = " ".join(str(text).split())
+            if len(norm) > PAGE_TEXT_CHARS:
+                norm = norm[:PAGE_TEXT_CHARS].rstrip()
+            if norm and norm not in seen:
+                seen.add(norm)
+                out.append(norm)
+
+        for di, start in enumerate(docs):
+            doc = nodes[start]
+            if doc.offscreen:
+                continue
+            end = docs[di + 1] if di + 1 < len(docs) else len(nodes)
+            text = self._document_text(doc)
+            if text:
+                for line in text.splitlines():
+                    add(line)
+                    if len(out) >= MAX_PAGE_TEXTS:
+                        return out
+                continue
+            for child in nodes[start + 1:end]:
+                if child.control_type not in PAGE_TEXT_TYPES or child.offscreen:
+                    continue
+                if child.rect is not None:
+                    if bounds is not None and not self._in_bounds(child.rect, bounds):
+                        continue
+                    if child.rect[2] <= 1 or child.rect[3] <= 1:
+                        continue
+                add(child.name)
+                if len(out) >= MAX_PAGE_TEXTS:
+                    return out
+        return out
 
     def read_dialog(self, hwnd: int) -> tuple[list[tuple[str, bool, bool]], bool, list[str]] | None:
         """``([(label, focused, default) of each button], something has the focus, texts)``; None if unreadable."""

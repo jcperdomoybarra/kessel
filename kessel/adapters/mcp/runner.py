@@ -352,6 +352,46 @@ def _poor_read(snap: Snapshot) -> bool:
     return sum(bool((e.label or e.value).strip()) for e in content) / len(content) < 0.25
 
 
+# Browser chrome (tabs, toolbar, address bar) lives at the top of a browser window; a structured read that
+# only has these controls says nothing about the web page itself.
+BROWSER_CHROME_ROLES = frozenset({"tab", "tab list", "tool bar", "menu bar", "title bar", "window", "menu"})
+BROWSER_CHROME_GENERIC_ROLES = frozenset({
+    "button", "push button", "entry", "text", "combo box", "toggle button", "check box", "label", "panel",
+    "group", "image", "icon", "separator", "menu item", "split button", "custom",
+})
+BROWSER_WEB_ROLES = frozenset({"link", "paragraph", "heading", "document text", "article"})
+BROWSER_CHROME_TOP_PX = 160
+BROWSER_CHROME_TOP_SHARE = 0.22
+BROWSER_APP_TOKENS = ("chromium", "brave", "chrome", "vivaldi", "edge", "electron")
+
+
+def _is_browser_chrome_control(element: Element, snap: Snapshot) -> bool:
+    role = (element.role or "").strip().lower()
+    if role == "document text":
+        return True  # a bare document container carries no readable controls; page_texts has its text
+    if role in BROWSER_WEB_ROLES:
+        return False
+    if role in BROWSER_CHROME_ROLES:
+        return True
+    if role not in BROWSER_CHROME_GENERIC_ROLES:
+        return False
+    g = element.rect.global_rect if element.rect else None
+    wr = snap.window.rect if snap.window is not None else None
+    if g is not None and wr is not None:
+        win_y, win_h = wr.global_rect[1], wr.global_rect[3]
+        height = max(win_h, snap.height or 0.0)
+        top = win_y + max(BROWSER_CHROME_TOP_PX, BROWSER_CHROME_TOP_SHARE * height)
+        return g[1] + g[3] / 2 <= top
+    return True
+
+
+def _browser_chrome_only(snap: Snapshot) -> bool:
+    """True when a structured read only found browser chrome (toolbar/tabs), not the web page content."""
+    if snap.mode == "cdp":
+        return False
+    return all(_is_browser_chrome_control(e, snap) for e in snap.elements)
+
+
 def _largest_free(grid: list[list[bool]]) -> tuple[int, int, int, int] | None:
     """``(col, row, cols, rows)`` of the largest rectangle of False cells (histogram and stack)."""
     best, area, heights = None, 0, [0] * len(grid[0])
@@ -1430,6 +1470,10 @@ class MtpRunner:
         self.ctx.image_needed = False
         return len(snap.elements)
 
+    def _append_page_text(self, snap: Snapshot, texts: list[str]) -> None:
+        head = f"page text ({len(texts)} blocks):"
+        self.ctx.screen_text = "\n".join([self._structured_text(snap), head, *texts])
+
     def _structured_text(self, snap: Snapshot) -> str:
         ox, oy = self.ctx.origin or (0.0, 0.0)
         body = [format_element(e, ox, oy) for e in snap.elements]
@@ -1535,6 +1579,32 @@ class MtpRunner:
         """The pinned page's text through CDP, None where CDP cannot read it."""
         return self.engine.cdp.page_texts(self.ctx.window) if self._cdp_active() else None
 
+    def _is_browser_window(self) -> bool:
+        win = self.ctx.window
+        if win is None:
+            return False
+        cdp = getattr(self.engine, "cdp", None)
+        fn = getattr(cdp, "is_browser_window", None)
+        if callable(fn):
+            try:
+                found = fn(win)
+            except Exception:
+                found = None
+            if isinstance(found, bool):
+                return found
+        app = (win.app or "").casefold()
+        return any(tok in app for tok in BROWSER_APP_TOKENS)
+
+    def _page_texts(self) -> list[str]:
+        """Page text from CDP when active, else from the driver's native web document (AT-SPI / UIA)."""
+        win = self.ctx.window
+        if win is None:
+            return []
+        try:
+            return list(self.engine.page_texts(win) or [])
+        except Exception:  # optional shortcut: a driver problem must not break a read
+            return []
+
     def _show_page_text(self, texts: list[str], include_image: bool) -> None:
         win = self.ctx.window
         head = f"window: {win.app} — {win.title} ({win.id})\nsource: page text (on screen)"
@@ -1546,7 +1616,7 @@ class MtpRunner:
     def _read(self, mode: str, *, include_image: bool = False, max_elements: int = 200,
               fill_gaps: bool = False) -> str:
         if mode == "text":
-            if self.ctx.window and (texts := self.engine.page_texts(self.ctx.window)):
+            if self.ctx.window and (texts := self._page_texts()):
                 self._show_page_text(texts, include_image)
                 return f"text: {len(texts)} blocks"
             mode = "auto"  # not a web page, or nothing readable in it
@@ -1566,6 +1636,14 @@ class MtpRunner:
                                   used_ocr=not n and mode == "auto" and has_ocr)
             snap = self.ctx.last_snapshot
             if n or mode == "structured":
+                if (mode == "auto" and n and snap.mode != "cdp" and _browser_chrome_only(snap)
+                        and (texts := self._page_texts())):
+                    # Only the browser chrome was listed: surface the page text before OCR.
+                    if include_image:
+                        self._capture()
+                        self.ctx.image_needed = True
+                    self._append_page_text(snap, texts)
+                    return f"auto: {n} browser chrome elements + page text ({len(texts)} blocks)"
                 added = None
                 if mode == "auto" and has_ocr:
                     if _poor_read(snap):
@@ -1579,7 +1657,7 @@ class MtpRunner:
                 source = "cdp" if snap.mode == "cdp" else "structured"
                 note = f" ({snap.note})" if snap.note and not snap.note.startswith("cdp:") else ""
                 return f"{source}: {n} elements" + ("" if added is None else f" + ocr ({added} lines)") + note
-            if texts := self._cdp_page_texts():
+            if texts := self._page_texts():
                 self._show_page_text(texts, include_image)
                 return f"auto: 0 elements -> page text ({len(texts)} blocks)"
             n = self._read_visual(include_image=include_image)

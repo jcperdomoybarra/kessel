@@ -393,6 +393,17 @@ class WindowsUiaDriver(OSDriver):
             note=f"origin={x},{y}; size={w}x{h}; 1 PNG px = 1 logical px; global = origin + pixel",
         )
 
+    def page_texts(self, window: Window) -> list[str]:
+        """Visible page text of a browser Document node through UI Automation (no CDP, no OCR)."""
+        hwnd = _parse_wid(window.id)
+        if not hwnd:
+            return []
+        bounds = window.rect.global_rect if window.rect else None
+        try:
+            return self.uia.page_texts(hwnd, bounds=bounds)
+        except Exception:  # page text is an optional shortcut: never break a read because of it
+            return []
+
     def verify_element_fresh(self, element: Element) -> tuple[bool, str]:
         return self.uia.verify_fresh(element)
 
