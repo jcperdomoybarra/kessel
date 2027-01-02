@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
 from kessel.adapters.mcp import launch as launch_mod
+from kessel.adapters.mcp.compact import format_element, format_legend, format_ocr_line
 from kessel.adapters.mcp.launch import (find_secret_prompt, is_secret_prompt, normalize_app_key, opened_since,
                                         prompt_note, prompt_only_message, resolve_launch_command, spawn_detached,
                                         windows_alias_match)
@@ -1336,7 +1337,7 @@ class MtpRunner:
         win = self.ctx.window
         w, h = self.ctx.size or (0, 0)
         head = f"window: {win.app} — {win.title} ({win.id})" if win else "window: -"
-        return f"{head}\nsource: {source}  size: {w}x{h}  coords: capture-relative (0..{w}, 0..{h})"
+        return f"{head}\nsource: {source} size: {w}x{h} coords: relative (0..{w}, 0..{h})"
 
     def _read_visual(self, *, include_image: bool) -> int:
         png = self._capture_fresh()
@@ -1349,7 +1350,7 @@ class MtpRunner:
         if lines is None:
             self.ctx.screen_text = self._header("vision") + "\n(no local OCR available; see image)"
         else:
-            body = [f"[{i}] {ln['text']} @ ({ln['cx']:g},{ln['cy']:g})" for i, ln in enumerate(lines)]
+            body = [format_ocr_line(ln) for ln in lines]
             self.ctx.screen_text = "\n".join([self._header("ocr"), *body] if body else
                                              [self._header("ocr"), "(OCR found no text; see image)"])
         self.ctx.image_needed = include_image or not lines
@@ -1377,16 +1378,14 @@ class MtpRunner:
 
     def _structured_text(self, snap: Snapshot) -> str:
         ox, oy = self.ctx.origin or (0.0, 0.0)
-        body = []
-        for e in snap.elements:
-            g = e.rect.global_rect if e.rect else None
-            rect = f"{g[0] - ox:g},{g[1] - oy:g} {g[2]:g}x{g[3]:g}" if g else "-"
-            states = e.attributes.get("states")
-            body.append(f"[{e.index}] {e.role} | {e.label} | {e.value} | {rect} | {e.token}"
-                        + (f" | {','.join(states)}" if states else ""))
+        body = [format_element(e, ox, oy) for e in snap.elements]
+        lines = [self._header(f"structured snapshot_id={snap.snapshot_id}")]
+        if snap.elements:
+            lines.append(format_legend(snap.elements))
+        lines.extend(body)
         if snap.note and not snap.note.startswith("cdp:"):
-            body.append(f"({snap.note})")
-        return "\n".join([self._header(f"structured snapshot_id={snap.snapshot_id}"), *body])
+            lines.append(f"note: {snap.note}")
+        return "\n".join(lines)
 
     def _add_ocr(self, snap: Snapshot, why: str = "few accessible controls") -> int | None:
         """Keep the controls of the read and append what OCR sees; None if that could not be done."""
@@ -1405,8 +1404,8 @@ class MtpRunner:
         return len(lines)
 
     def _append_ocr(self, snap: Snapshot, why: str, lines: list[dict[str, Any]]) -> None:
-        head = f"ocr ({why}; these lines have no index, use click_text):"
-        body = [f"- {ln['text']} @ ({ln['cx']:g},{ln['cy']:g})" for ln in lines]
+        head = f"ocr ({why}; use click_text):"
+        body = [format_ocr_line(ln) for ln in lines]
         # re-rendered: the capture may have refined the origin the coordinates are relative to
         self.ctx.screen_text = "\n".join([self._structured_text(snap), head, *(body or ["(no text found)"])])
 
@@ -2593,8 +2592,8 @@ class MtpRunner:
         if not (self.ctx.ocr_fresh and lines) or (want and not any(want in normalize_text(ln["text"]) for ln in lines)):
             return ""
         shown = lines[:OCR_SUMMARY_LINES]
-        body = [f"- {ln['text']} @ ({ln['cx']:g},{ln['cy']:g})" for ln in shown]
-        more = [f"- ... {len(lines) - len(shown)} more (read_screen)"] if len(lines) > len(shown) else []
+        body = [format_ocr_line(ln) for ln in shown]
+        more = [f"... {len(lines) - len(shown)} more (read_screen)"] if len(lines) > len(shown) else []
         return "\nocr_lines (%d):\n%s" % (len(lines), "\n".join(body + more))
 
     def _op_wait_window(self, a: dict[str, Any]) -> str:

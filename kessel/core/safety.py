@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import re
 import unicodedata
@@ -36,6 +37,26 @@ def compute_element_token(snapshot_id: str, index: int, role: str, label: str) -
     """Deterministic 16-hex-char token binding an element to its snapshot."""
     raw = "\x1f".join((snapshot_id, str(index), role, label)).encode()
     return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def token_matches(given: str, expected: str) -> bool:
+    """Accept the canonical 16-hex token or its compact base64 display prefix (>=3 chars)."""
+    if given == expected:
+        return True
+    if (not isinstance(given, str) or not isinstance(expected, str)
+            or len(expected) != 16 or not all(c in "0123456789abcdef" for c in expected)):
+        return False
+    full_b64 = base64.urlsafe_b64encode(bytes.fromhex(expected)).decode("ascii").rstrip("=")
+    if 3 <= len(given) <= len(full_b64) and full_b64.startswith(given):
+        return True
+    # Also accept the 11-char base64 form decoded back to the exact 16 hex chars.
+    if len(given) == 11:
+        try:
+            raw = base64.urlsafe_b64decode(given + "=")
+        except Exception:
+            return False
+        return len(raw) == 8 and raw.hex() == expected
+    return False
 
 
 class SnapshotStore:
@@ -81,7 +102,7 @@ class SnapshotStore:
         if not isinstance(index, int) or not 0 <= index < len(snapshot.elements):
             raise StaleElementError(f"Element {index} does not exist in snapshot {sid}.")
         element = snapshot.elements[index]
-        if token is not None and token != element.token:
+        if token is not None and not token_matches(token, element.token):
             raise StaleElementError(
                 f"Element {index} token does not match snapshot {sid}; re-inspect."
             )

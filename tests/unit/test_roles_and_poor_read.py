@@ -220,8 +220,9 @@ class PoorReadTest(unittest.TestCase):
         driver, runner, out = read([button("Ayuda")], engram=engram)
         text = out["screen_text"]
         self.assertIn("source: structured snapshot_id=", text)
-        self.assertIn("[0] button | Ayuda", text)
-        self.assertIn("Ask anything @ (200,715)", text)
+        self.assertIn("[0] btn|Ayuda", text)
+        self.assertIn("btn=button", text)
+        self.assertIn("Ask anything@200,715", text)
         self.assertNotIn("[0] New chat", text)  # OCR lines carry no index to confuse with press
         self.assertIn("ocr", out["steps"][1]["message"])
         self.assertEqual(driver.captures, 1)
@@ -314,7 +315,7 @@ class UnexplainedAreaTest(unittest.TestCase):
         x, y, w, h = perception.asked[-1]
         self.assertGreater(w * h, 0.5 * 720 * 786)
         self.assertIn("ocr (area without readable controls;", out["screen_text"])
-        self.assertIn(f"Ask anything @ ({200 + x},{715 + y})", out["screen_text"])
+        self.assertIn(f"Ask anything@{200 + x},{715 + y}", out["screen_text"])
         self.assertIn("+ ocr (2 lines)", out["steps"][1]["message"])
 
     def test_a_blank_area_is_not_read(self):

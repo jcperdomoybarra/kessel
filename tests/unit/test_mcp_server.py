@@ -19,6 +19,7 @@ from unittest import mock
 
 from kessel.adapters.mcp import SUPPORTED_PROTOCOL_VERSIONS, TOOL_DEFINITIONS, McpServer, serve
 from kessel.adapters.mcp import server as mcp_server
+from kessel.adapters.mcp.compact import abbreviate_role, display_token
 from kessel.cli.main import build_parser
 from kessel.core.engine import KesselEngine
 from kessel.core.safety import RiskGuard
@@ -402,9 +403,9 @@ class MultimodalTests(McpTestCase):
         self.assertIn("coords: image/window-relative logical pixels (0..640, 0..480);", text)
         self.assertNotIn("origin=100,200", text)
         self.assertIn("truncated: false", text)
-        self.assertIn(f"[0] button | OK |  | 10.4,20 80x30 | token={snap.elements[0].token}", text)
-        self.assertIn(f"[1] button | Post |  | - | token={snap.elements[1].token}", text)
-        self.assertIn(f"[2] entry | What's happening? |  | - | token={snap.elements[2].token} | editable", text)
+        self.assertIn(f"[0] btn|OK||10.4,20 80x30|{display_token(snap.elements[0].token)}", text)
+        self.assertIn(f"[1] btn|Post||-|{display_token(snap.elements[1].token)}", text)
+        self.assertIn(f"[2] ent|What's happening?||-|{display_token(snap.elements[2].token)}|ed", text)
         self.assertNotIn("capture_visual", [c[0] for c in self.driver.calls])
         self.assertEqual(self.server._last_capture_origin, (100.0, 200.0))
         self.assertEqual(self.server._last_capture_size, (640, 480))
@@ -433,7 +434,7 @@ class MultimodalTests(McpTestCase):
         self.assertTrue(snap.elements)  # the structured snapshot, not the visual one
         self.assertEqual(store.latest_snapshot_id, sid)
         first = snap.elements[0]
-        self.assertIn(f"[0] {first.role} | {first.label} |  | {first_rect} | token={first.token}", text)
+        self.assertIn(f"[0] {abbreviate_role(first.role)}|{first.label}||{first_rect}|{display_token(first.token)}", text)
         result, body = self.call_json("kessel_press", index=0, token=first.token, snapshot_id=sid)
         self.assertFalse(result["isError"], body)
         self.assertTrue(body["ok"])
@@ -445,11 +446,11 @@ class MultimodalTests(McpTestCase):
         text = self._hybrid_roundtrip(make_hybrid_driver(), HYBRID_ORIGIN, "10,0 60x20")
         self.assertIn(("capture_visual", False), self.driver.calls)  # plain PNG: no SoM renumbering
         self.assertIn("size: 420x300", text)
-        self.assertIn("[1] spin button |  |  | 10,22 60x20", text)
+        self.assertIn("[1] spin|||10,22 60x20|", text)
 
     def test_hybrid_prusaslicer_returns_text_and_png_and_press_works(self):
         text = self._hybrid_roundtrip(make_prusa_driver(), PRUSA_ORIGIN, "20,40 80x24")
-        self.assertIn("[0] push button | Plater", text)
+        self.assertIn("[0] pbtn|Plater|", text)
         self.assertIn("size: 1920x1056", text)
 
     def test_hybrid_with_failed_screenshot_keeps_structured_controls(self):
@@ -458,7 +459,7 @@ class MultimodalTests(McpTestCase):
         result, text = self.inspect()
         self.assertEqual([b["type"] for b in result["content"]], ["text"])
         self.assertIn("window_occluded", text)
-        self.assertIn("[36] label | Layer height", text)
+        self.assertIn("[36] lbl|Layer height|", text)
         self.assertEqual(self.server._last_capture_origin, tuple(float(v) for v in HYBRID_ORIGIN))
 
     def test_hybrid_screenshot_exception_keeps_structured_controls(self):
@@ -784,7 +785,7 @@ class SubprocessTests(unittest.TestCase):
         text = result["content"][0]["text"]
         self.assertIn("10.4,20 80x30", text)
         sid = text.split("snapshot_id: ", 1)[1].split()[0]
-        post_token = next(line for line in text.splitlines() if line.startswith("[1] ")).rsplit("token=", 1)[1]
+        post_token = next(line for line in text.splitlines() if line.startswith("[1] ")).split("|")[4]
 
         result, body = self.tool(proc, "kessel_press", index=1, token=post_token, snapshot_id=sid)
         self.assertTrue(result["isError"])

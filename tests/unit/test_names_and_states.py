@@ -160,11 +160,11 @@ class StatesTest(unittest.TestCase):
         self.assertIsInstance(runner, MtpRunner)
         runner.run([{"op": "focus", "window": T3_ID}])
         self.assertEqual(runner._structured_text(snap).splitlines()[-3:], [
-            "[1] checkbox | Acepto |  | - | t1 | disabled,checked", "[2] entry | Buscar: |  | - | t2 | focused",
-            "[3] button | Abrir |  | - | t3"])
+            "[1] chk|Acepto||-|t1|dis,chk", "[2] ent|Buscar:||-|t2|ed,foc",
+            "[3] btn|Abrir||-|t3"])
         self.assertEqual(McpServer(runner.engine)._describe(snap, None, (0, 0)).splitlines()[-3:], [
-            "[1] checkbox | Acepto |  | - | token=t1 | disabled,checked",
-            "[2] entry | Buscar: |  | - | token=t2 | editable | focused", "[3] button | Abrir |  | - | token=t3"])
+            "[1] chk|Acepto||-|t1|dis,chk", "[2] ent|Buscar:||-|t2|ed,foc",
+            "[3] btn|Abrir||-|t3"])
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ from kessel.adapters.mcp import launch as launch_mod
 from kessel.adapters.mcp.launch import (APP_ENV_PREFIX, find_secret_prompt, is_secret_prompt, normalize_app_key,
                                         opened_since, prompt_note, prompt_only_message, resolve_launch_command,
                                         spawn_detached, windows_alias_match)
+from kessel.adapters.mcp.compact import format_element, format_legend
 from kessel.adapters.mcp.runner import MtpRunner, OPS as MTP_OPS, RETURN_IMAGE_MODES
 from kessel.cli.stdio_server import _lines, configure_utf8_stdio, load_driver
 from kessel.core.cdp import ENV_PINNED
@@ -726,13 +727,13 @@ class McpServer:
     def _describe(self, snap: Snapshot, origin: tuple[float, float] | None, size: tuple[int, int],
                   controls_read: bool = True) -> str:
         win = snap.window
-        lines = [f"snapshot_id: {snap.snapshot_id}  mode: {snap.mode}  driver: {self.engine.driver.name}"]
+        lines = [f"snapshot_id: {snap.snapshot_id} mode: {snap.mode} driver: {self.engine.driver.name}"]
         if win:
             lines.append(f"window: {win.app} — {win.title} ({win.id})")
         lines.append(f"size: {size[0]}x{size[1]}")
         if origin:
             lines.append(f"coords: image/window-relative logical pixels (0..{size[0]}, 0..{size[1]}); "
-                         "Kessel adds window offset automatically (do NOT add offsets)")
+                         "Kessel adds offset (do NOT add it)")
         else:
             lines.append("coords: no capture origin; kessel_click_xy/kessel_scroll x,y are global logical pixels")
         if clean_note := _sanitize_capture_note(snap.note or ""):
@@ -747,16 +748,11 @@ class McpServer:
                          else "truncated: true (raise max_elements)")
         else:
             lines.append("truncated: false")
+        if snap.elements:
+            lines.append(format_legend(snap.elements))
         ox, oy = origin or (0.0, 0.0)
         for e in snap.elements:
-            g = e.rect.global_rect if e.rect else None
-            rect = f"{g[0] - ox:g},{g[1] - oy:g} {g[2]:g}x{g[3]:g}" if g else "-"
-            line = f"[{e.index}] {e.role} | {e.label} | {e.value} | {rect} | token={e.token}"
-            if e.attributes.get("editable") or e.role in EDITABLE_ROLES:
-                line += " | editable"
-            if states := e.attributes.get("states"):
-                line += f" | {','.join(states)}"
-            lines.append(line)
+            lines.append(format_element(e, ox, oy))
         return "\n".join(lines)
 
     def _multimodal(self, snap: Snapshot, controls_read: bool = True) -> dict[str, Any]:
