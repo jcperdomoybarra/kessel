@@ -462,72 +462,83 @@ def _type_name(types: Any) -> str:
     return "|".join(_TYPE_NAMES[t] for t in (types if isinstance(types, tuple) else (types,)))
 
 
+def _validate_step(step: Any, where: str, *, allow_fallback: bool = True) -> dict[str, Any]:
+    """Validate one flat step (and, when allowed, its single fallback step). Raises ValueError."""
+    if not isinstance(step, dict):
+        raise ValueError(f"{where}: must be an object with an 'op', not {type(step).__name__}.")
+    op = step.get("op")
+    if op not in OPS:
+        raise ValueError(f"{where}: unknown op {op!r}; valid ops: {sorted(OPS)}.")
+    spec = OPS[op]
+    args = {k: v for k, v in step.items() if k not in ("op", "fallback") and v is not None}
+    if isinstance(args.get(op), dict):
+        nested = args.pop(op)
+        for nk, nv in nested.items():
+            if nv is not None and nk not in args:
+                args[nk] = nv
+    if op == "keys" and "keys" in args and "combo" not in args:
+        args["combo"] = args.pop("keys")
+    if op == "focus" and "window" not in args:
+        for alias in ("app", "target"):
+            if alias in args:
+                args["window"] = args.pop(alias)
+                break
+    explicit_keys = set(args)
+    if unknown := sorted(set(args) - set(spec)):
+        raise ValueError(f"{where} ({op}): unknown argument(s) {unknown}.")
+    for key, (types, default) in spec.items():
+        if key not in args:
+            if key == "optional":  # absent == False; keeps validated steps byte-identical for old programs
+                continue
+            if default is _REQ:
+                raise ValueError(f"{where} ({op}): missing required argument '{key}'.")
+            args[key] = default
+            continue
+        value = args[key]
+        if isinstance(value, bool) and bool not in (types if isinstance(types, tuple) else (types,)):
+            raise ValueError(f"{where} ({op}): {key} must be {_type_name(types)}, not {value!r}.")
+        if types is int and isinstance(value, float) and value.is_integer():
+            args[key] = value = int(value)
+        if not isinstance(value, types):
+            raise ValueError(f"{where} ({op}): {key} must be {_type_name(types)}, not {value!r}.")
+        if key in ENUMS and value not in ENUMS[key]:
+            raise ValueError(f"{where} ({op}): {key} must be one of {list(ENUMS[key])}, not {value!r}.")
+    if op == "launch" and args["args"] is not None:
+        if not all(isinstance(x, str) for x in args["args"]):
+            raise ValueError(f"{where} (launch): args must be a list of strings.")
+        if args["args"] and "reuse_existing" not in explicit_keys:
+            args["reuse_existing"] = False
+    if op == "click_text" and args["nth"] is not None and args["nth"] < 1:
+        raise ValueError(f"{where} (click_text): nth starts at 1.")
+    if op == "scroll" and (args["x"] is None) != (args["y"] is None):
+        raise ValueError(f"{where} (scroll): x and y must be given together, or neither.")
+    if op == "wait_text" and not any(isinstance(args[k], str) and args[k].strip()
+                                     for k in ("contains", "until_gone")):
+        raise ValueError(f"{where} (wait_text): give a non-empty 'contains' and/or 'until_gone'.")
+    if op == "wait_window" and not any(isinstance(args[k], str) and args[k].strip()
+                                       for k in ("app", "title")):
+        raise ValueError(f"{where} (wait_window): give a non-empty 'app' and/or 'title'.")
+    if (key := NON_EMPTY.get(op)) and not str(args[key]).strip():
+        raise ValueError(f"{where} ({op}): {key} must not be empty.")
+    validated = {"op": op, **args}
+    fallback = step.get("fallback")
+    if fallback is not None:
+        if not allow_fallback:
+            raise ValueError(f"{where} ({op}): fallback cannot itself have a 'fallback' (only one alternative step is allowed).")
+        if not isinstance(fallback, dict):
+            raise ValueError(f"{where} ({op}): fallback must be a single step object with an 'op', "
+                             f"not {type(fallback).__name__}.")
+        validated["fallback"] = _validate_step(fallback, f"{where} ({op}) fallback", allow_fallback=False)
+    return validated
+
+
 def validate_steps(steps: Any) -> list[dict[str, Any]]:
     """Strict program validation; returns the steps with defaults filled in. Raises ValueError."""
     if not isinstance(steps, list) or not steps:
         raise ValueError("steps must be a non-empty list of step objects.")
     if len(steps) > MAX_STEPS:
         raise ValueError(f"Too many steps ({len(steps)}); the maximum per batch is {MAX_STEPS}.")
-    out: list[dict[str, Any]] = []
-    for i, step in enumerate(steps):
-        if not isinstance(step, dict):
-            raise ValueError(f"step {i}: must be an object with an 'op', not {type(step).__name__}.")
-        op = step.get("op")
-        if op not in OPS:
-            raise ValueError(f"step {i}: unknown op {op!r}; valid ops: {sorted(OPS)}.")
-        spec = OPS[op]
-        args = {k: v for k, v in step.items() if k != "op" and v is not None}
-        if isinstance(args.get(op), dict):
-            nested = args.pop(op)
-            for nk, nv in nested.items():
-                if nv is not None and nk not in args:
-                    args[nk] = nv
-        if op == "keys" and "keys" in args and "combo" not in args:
-            args["combo"] = args.pop("keys")
-        if op == "focus" and "window" not in args:
-            for alias in ("app", "target"):
-                if alias in args:
-                    args["window"] = args.pop(alias)
-                    break
-        explicit_keys = set(args)
-        if unknown := sorted(set(args) - set(spec)):
-            raise ValueError(f"step {i} ({op}): unknown argument(s) {unknown}.")
-        for key, (types, default) in spec.items():
-            if key not in args:
-                if key == "optional":  # absent == False; keeps validated steps byte-identical for old programs
-                    continue
-                if default is _REQ:
-                    raise ValueError(f"step {i} ({op}): missing required argument '{key}'.")
-                args[key] = default
-                continue
-            value = args[key]
-            if isinstance(value, bool) and bool not in (types if isinstance(types, tuple) else (types,)):
-                raise ValueError(f"step {i} ({op}): {key} must be {_type_name(types)}, not {value!r}.")
-            if types is int and isinstance(value, float) and value.is_integer():
-                args[key] = value = int(value)
-            if not isinstance(value, types):
-                raise ValueError(f"step {i} ({op}): {key} must be {_type_name(types)}, not {value!r}.")
-            if key in ENUMS and value not in ENUMS[key]:
-                raise ValueError(f"step {i} ({op}): {key} must be one of {list(ENUMS[key])}, not {value!r}.")
-        if op == "launch" and args["args"] is not None:
-            if not all(isinstance(x, str) for x in args["args"]):
-                raise ValueError(f"step {i} (launch): args must be a list of strings.")
-            if args["args"] and "reuse_existing" not in explicit_keys:
-                args["reuse_existing"] = False
-        if op == "click_text" and args["nth"] is not None and args["nth"] < 1:
-            raise ValueError(f"step {i} (click_text): nth starts at 1.")
-        if op == "scroll" and (args["x"] is None) != (args["y"] is None):
-            raise ValueError(f"step {i} (scroll): x and y must be given together, or neither.")
-        if op == "wait_text" and not any(isinstance(args[k], str) and args[k].strip()
-                                         for k in ("contains", "until_gone")):
-            raise ValueError(f"step {i} (wait_text): give a non-empty 'contains' and/or 'until_gone'.")
-        if op == "wait_window" and not any(isinstance(args[k], str) and args[k].strip()
-                                           for k in ("app", "title")):
-            raise ValueError(f"step {i} (wait_window): give a non-empty 'app' and/or 'title'.")
-        if (key := NON_EMPTY.get(op)) and not str(args[key]).strip():
-            raise ValueError(f"step {i} ({op}): {key} must not be empty.")
-        out.append({"op": op, **args})
-    return out
+    return [_validate_step(step, f"step {i}") for i, step in enumerate(steps)]
 
 
 def _settle_follows(program: list[dict[str, Any]], i: int) -> bool:
@@ -708,31 +719,43 @@ class MtpRunner:
                 ts = self._clock()
                 entry: dict[str, Any] = {"step": i, "op": step["op"], "ok": True, "code": None, "message": ""}
                 try:
-                    if step["op"] in INPUT_OPS:
-                        self.ctx.settle_next = _settle_follows(program, i)
-                        self.ctx.read_follows = _read_follows(program, i)
-                        self.ctx.last_input_op = step["op"]
-                        self.ctx.settled_after = None  # a mutating input invalidates the earlier ready/settled state
-                    if step["op"] == "wait_settled":
-                        self.ctx.next_read_mode = _read_mode_after(program, i)
-                    if step["op"] not in ("read_screen", "assert_text"):
-                        self.ctx.unread_input = None
-                        if step["op"] != "wait_settled":  # an already-settled wait_settled keeps the frame it reuses
-                            self.ctx.fresh_png = None  # whatever this step does, the settled frame is no longer the screen
-                    self._verify_confirmation(step)
-                    entry["message"] = self._handlers[step["op"]](step)
+                    entry["message"] = self._execute_step(step, program, i)
                     completed += 1
-                    if step["op"] in INPUT_OPS:
-                        self.ctx.input_since_bind = True
-                        self.ctx.dialog_pending = step["op"] in DIALOG_TRIGGER_OPS or bool(step.get("submit"))
-                    elif step["op"] in ("wait_ready", "wait_settled", "wait_window", "wait_text"):
-                        self.ctx.dialog_pending = False  # already waited
                 except StepError as e:
-                    if step.get("optional") and e.code in SKIPPABLE_CODES:
+                    fallback = step.get("fallback")
+                    if fallback is not None and e.code not in HALTING_CODES:
+                        entry["used_fallback"] = True
+                        entry["fallback_from"] = step["op"]
+                        entry["primary_error"] = e.code
+                        if str(e):
+                            entry["primary_message"] = str(e)
+                        try:
+                            entry["message"] = self._execute_step(fallback, program, i)
+                            completed += 1
+                        except StepError as fe:
+                            if step.get("optional") and fe.code in SKIPPABLE_CODES:
+                                entry.update(skipped=True, skip_reason=fe.code,
+                                             message=f"skipped (optional): {fe}")
+                                if fe.details:
+                                    entry["details"] = dict(fe.details)
+                                completed += 1
+                            else:
+                                entry.update(ok=False, code=fe.code, message=str(fe))
+                                if fe.details:
+                                    entry["details"] = dict(fe.details)
+                                if fe.code == "confirmation_required":
+                                    self._add_confirmation_token(fallback, entry)
+                        except Exception as fe:
+                            entry.update(ok=False, code="internal_error", message=f"{type(fe).__name__}: {fe}")
+                    elif step.get("optional") and e.code in SKIPPABLE_CODES:
                         entry.update(skipped=True, skip_reason=e.code, message=f"skipped (optional): {e}")
+                        if e.details:
+                            entry["details"] = dict(e.details)
                         completed += 1
                     else:
                         entry.update(ok=False, code=e.code, message=str(e))
+                        if e.details:
+                            entry["details"] = dict(e.details)
                         if e.code == "confirmation_required":
                             self._add_confirmation_token(step, entry)
                 except Exception as e:  # a driver/perception bug stops the batch instead of killing the session
@@ -765,6 +788,28 @@ class MtpRunner:
             "failed_step": failed_step,
             "error_code": error_code,
         }
+
+    def _execute_step(self, step: dict[str, Any], program: list[dict[str, Any]], i: int) -> str:
+        """Run one step (primary or fallback) with the same context setup, confirmation and RiskGuard path."""
+        if step["op"] in INPUT_OPS:
+            self.ctx.settle_next = _settle_follows(program, i)
+            self.ctx.read_follows = _read_follows(program, i)
+            self.ctx.last_input_op = step["op"]
+            self.ctx.settled_after = None  # a mutating input invalidates the earlier ready/settled state
+        if step["op"] == "wait_settled":
+            self.ctx.next_read_mode = _read_mode_after(program, i)
+        if step["op"] not in ("read_screen", "assert_text"):
+            self.ctx.unread_input = None
+            if step["op"] != "wait_settled":  # an already-settled wait_settled keeps the frame it reuses
+                self.ctx.fresh_png = None  # whatever this step does, the settled frame is no longer the screen
+        self._verify_confirmation(step)
+        message = self._handlers[step["op"]](step)
+        if step["op"] in INPUT_OPS:
+            self.ctx.input_since_bind = True
+            self.ctx.dialog_pending = step["op"] in DIALOG_TRIGGER_OPS or bool(step.get("submit"))
+        elif step["op"] in ("wait_ready", "wait_settled", "wait_window", "wait_text"):
+            self.ctx.dialog_pending = False  # already waited
+        return message
 
     # -- plumbing --------------------------------------------------------------------
 

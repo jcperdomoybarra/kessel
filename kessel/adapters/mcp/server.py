@@ -182,6 +182,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                                 "description": ("Skip this step (ok, skipped=true) instead of stopping the "
                                                                 "batch if it is not found / times out. Never skips a "
                                                                 "RiskGuard block. Default false.")},
+                                   "fallback": {"type": "object",
+                                                "description": ("Single alternative step object (same args, no nested "
+                                                                "fallback) to run locally if this step fails "
+                                                                "recoverably. Never runs after confirmation_required, "
+                                                                "password_prompt_open, target_changed or "
+                                                                "app_unresponsive; a RiskGuard block applies to it too. "
+                                                                "On success the step is ok with used_fallback=true and "
+                                                                "primary_error/fallback_from.")},
                                    "delivery_mode": {"type": "string", "enum": ["background", "foreground"]},
                                    "include_image": {"type": "boolean",
                                                      "description": "Attach a PNG for this read_screen only (default false). Set true ONLY to inspect non-text visuals (colors, layout, 3D preview) that text/OCR cannot show: {'op': 'read_screen', 'include_image': true}."},
