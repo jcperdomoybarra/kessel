@@ -486,7 +486,7 @@ class EngramSkipStructuredTest(unittest.TestCase):
         self.assertEqual(driver.ops("inspect"), [])
         self.assertEqual(driver.captures, 1)
         self.assertIn("skip_structured", out["steps"][1]["message"])
-        self.assertIn("[1] Ask anything @ (200,715)", out["screen_text"])
+        self.assertIn("Ask anything@200,715", out["screen_text"])
         self.assertEqual(engram.profile, {})
 
     def test_without_skip_tries_structured_first_and_records_profile(self):
@@ -498,7 +498,8 @@ class EngramSkipStructuredTest(unittest.TestCase):
         self.assertEqual(len(driver.ops("inspect")), 1)
         self.assertEqual(driver.captures, 0)
         self.assertEqual(engram.profile, {"com.t3tools.T3Code": [4]})
-        self.assertIn("push button | Send", out["screen_text"])
+        self.assertIn("pbtn|Send", out["screen_text"])
+        self.assertIn("pbtn=push button", out["screen_text"])
         self.assertIsNone(out["image_b64"])
 
     def test_skip_is_ignored_without_ocr(self):

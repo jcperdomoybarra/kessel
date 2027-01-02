@@ -61,7 +61,7 @@ class OcrFrameCache(unittest.TestCase):
         msg = out["steps"][-1]["message"]
         self.assertIn("found 'new chat'", msg)
         self.assertIn("ocr_lines (", msg)
-        self.assertIn("- New chat @ (", msg)
+        self.assertIn("New chat@", msg)
 
 
 if __name__ == "__main__":
