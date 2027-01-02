@@ -46,6 +46,7 @@ SWITCH_ROLES = frozenset({7, 44, 62})      # check box, radio button, toggle but
 SWITCH_KINDS = ("switch", "checkbox")      # their ARIA role, as web toolkits tell it
 RELATION_LABELLED_BY = 2
 ROLE_TABLE = 55
+ROLE_TREE, ROLE_TREE_TABLE = 65, 66
 ROLE_APPLICATION = 75
 MENU_ROLES = frozenset({8, 33, 35, 45})  # may be drawn in a popup: their window coordinates are the popup's
 ROLE_POPUP_MENU = 41
@@ -63,6 +64,7 @@ ROLE_ROW_ROLES = frozenset({ROLE_LIST_ITEM, ROLE_TREE_ITEM, ROLE_TABLE_CELL, 47,
 ROLE_ROW_HOLDERS = frozenset({ROLE_LIST_BOX, ROLE_TABLE, 65, 66})  # list box, table, tree, tree table
 MAX_NAMELESS_ROWS = 40     # GTK 3 list box rows named from their labels per read
 ROLE_LAYERED_PANE = 30      # GtkIconView
+SAMPLE_VIEW_ROLES = frozenset({ROLE_TABLE, ROLE_TREE, ROLE_TREE_TABLE, ROLE_LAYERED_PANE, ROLE_LIST_BOX})
 ROLE_SCROLL_BAR = 48
 ROLE_WINDOW = 69             # GTK3 context menu: a nameless window beside the real one, holding a menu
 DIALOG_ROLES = frozenset({2, 16, 19})  # alert, dialog, file chooser
@@ -95,6 +97,9 @@ STATE_ACTIVE = 1 << 1
 STATE_MODAL = 1 << 16
 TITLES_BUDGET = 0.3          # seconds to list the windows of a few applications
 SLOW_REST_S = 5.0            # an application that missed it is not asked again for this long
+PROBE_S = 0.35               # seconds to look for a huge view before using the sampled walk
+PROBE_NODES = 120            # nodes the probe may inspect outside views
+SAMPLE_POINTS = 700          # hit-test points at most while sampling one huge view
 
 
 # ---------------------------------------------------------------------------
@@ -339,6 +344,11 @@ class AtspiClient:
         self.csd = None  # _GTK_FRAME_EXTENTS of the window being read, where the driver knows them
         self.tree: dict = {}  # GTK 4 only: object -> (role, state, parent) of the nodes of the last read
         self.cut = False  # the last GTK 4 walk ran out of time or nodes
+        self._known_roles: dict = {}  # objects whose role/state was read by a walk in this read
+        self._known_states: dict = {}
+        self._boxes: dict = {}  # extents already read this operation (window coordinates)
+        self._wide_views: set = set()  # closed nodes with more children than WIDE_NODE
+        self._window = None  # the window object of the current read
         self._toolkits: dict[str, tuple[str, str]] = {}  # D-Bus name -> (toolkit, version)
         self._gtk4_apps: dict[str, bool] = {}  # D-Bus name -> is it a GTK 4 application
         self._not_web: set[tuple[str, int]] = set()  # (window id, pid) with no page text to read
@@ -665,6 +675,81 @@ class AtspiClient:
             self._toolkits[bus] = (name.casefold(), version)
         return self._toolkits[bus]
 
+    def _toolkit_many(self, obj, end: float) -> tuple[str, str]:
+        """The same, through ``many`` so probing never changes what a fake's ``call`` expects."""
+        bus = obj[0]
+        if bus in self._toolkits:
+            return self._toolkits[bus]
+        root = (bus, ROOT[1])
+        try:
+            got = self.many([(root, *self.prop(n, A + "Application")) for n in ("ToolkitName", "Version")],
+                            ms=_left_ms(end))
+        except Exception:
+            return "", ""
+        if self.timed_out or len(got) < 2 or not got[0] or not got[1]:
+            return "", ""
+        try:
+            name, version = str(got[0][0]).casefold(), str(got[1][0])
+        except (IndexError, TypeError):
+            return "", ""
+        if not name:
+            return "", ""
+        self._toolkits[bus] = (name, version)
+        return name, version
+
+    def _wide_gtk3_view(self, obj, end: float) -> bool:
+        """Is there a GTK 3 view with thousands of rows/icons in this window? A cheap walk of the containers
+        outside views, stopping at the first node with more children than ``WIDE_NODE``. Collection.GetMatches
+        over such a tree walks every node in the application, which is what makes a huge folder slow."""
+        name, version = self._toolkit_many(obj, end)
+        if not (name == "gtk" and version.startswith("3")):
+            return False
+        frontier, seen, probed = [obj], {obj}, 0
+        while frontier and probed < PROBE_NODES and time.perf_counter() < end:
+            got = self.many(
+                [c for o in frontier for c in (
+                    (o, *self.prop("ChildCount")),
+                    (o, A + "Accessible", "GetRole", None),
+                )],
+                ms=_left_ms(end),
+            )
+            if self.timed_out:
+                return False
+            open_ = []
+            for i, o in enumerate(frontier):
+                count, role = got[2 * i], got[2 * i + 1]
+                probed += 1
+                if not count:
+                    continue
+                try:
+                    n = int(count[0])
+                except (IndexError, TypeError, ValueError):
+                    continue
+                if role and role[0] in SAMPLE_VIEW_ROLES:
+                    if n > WIDE_NODE:
+                        return True
+                    continue  # a small view: do not walk its rows just to look for a huge one
+                if n > WIDE_NODE:
+                    continue  # a wide ordinary container is not a view: do not walk its children either
+                if n > 0:
+                    open_.append(o)
+            if not open_:
+                return False
+            kids_list = self.many(
+                [(o, A + "Accessible", "GetChildren", None) for o in open_], ms=_left_ms(end)
+            )
+            if self.timed_out:
+                return False
+            nxt = []
+            for reply in kids_list:
+                for child in (reply[0] if reply else []) or []:
+                    c = tuple(child)
+                    if c not in seen:
+                        seen.add(c)
+                        nxt.append(c)
+            frontier = nxt
+        return False
+
     def _is_gtk4(self, obj) -> bool:
         name, version = self._toolkit(obj)
         return name == "gtk" and version.startswith("4")
@@ -778,71 +863,244 @@ class AtspiClient:
         asked for its children."""
         ext_arg = GLib.Variant("(u)", (1,))
         boxes = self._ask([obj, *tables], A + "Component", "GetExtents", ext_arg, end=end)
+        if boxes[obj] and boxes[obj][0] and len(boxes[obj][0]) == 4:
+            self._boxes[obj] = tuple(boxes[obj][0])
         win = boxes[obj][0] if boxes[obj] else None
-
-        def under(table, points) -> list[tuple[int, int, int]]:
-            """(row, column, y) of the cells found at these window points."""
-            hits = self.many(
-                [(table, A + "Component", "GetAccessibleAtPoint", GLib.Variant("(iiu)", (x, y, 1)))
-                 for x, y in points], ms=_left_ms(end))
-            at = {tuple(h[0]): pt for h, pt in zip(hits, points) if h and not h[0][1].endswith("/null")}
-            where = self._ask(list(at), *self.prop("Position", A + "TableCell"), end=end)
-            return [(*w[0], at[c][1]) for c, w in where.items() if w]
 
         seen, total = {}, 0
         for table in tables:
-            if not boxes[table]:
+            if not boxes[table] or not boxes[table][0] or len(boxes[table][0]) != 4:
                 continue
-            x, y, w, h = boxes[table][0]
+            box = tuple(boxes[table][0])
+            if box[2] > 0 and box[3] > 0:
+                self._boxes[table] = box
+            x, y, w, h = box
             if win:
                 x1, y1 = min(x + w, win[0] + win[2]), min(y + h, win[1] + win[3])
                 x, y = max(x, win[0]), max(y, win[1])
                 w, h = x1 - x, y1 - y
             if w < 4 or h < 4:
                 continue
-            left = under(table, [(x + 2, py) for py in (*range(y + 1, y + h - 2, 8), y + h - 2)])
-            if not left:
+
+            cache: dict = {}
+
+            def probe(points):
+                todo = [pt for pt in points if pt not in cache]
+                if todo:
+                    hits = self.many(
+                        [(table, A + "Component", "GetAccessibleAtPoint",
+                          GLib.Variant("(iiu)", (px, py, 1))) for px, py in todo],
+                        ms=_left_ms(end),
+                    )
+                    for pt, h in zip(todo, hits):
+                        cache[pt] = tuple(h[0]) if h and not h[0][1].endswith("/null") else None
+                return [cache[p] for p in points]
+
+            # Vertical: find the top and bottom visible rows.
+            v_points = [(x + 2, yy) for yy in [y + 1, y + (h // 4), y + (h // 2), y + (3 * h // 4), y + h - 2]]
+            v_hits = probe(v_points)
+            if not any(v_hits):
+                dense_y = [*range(y + 1, y + h - 2, 8), y + h - 2]
+                v_points = [(x + 2, yy) for yy in dense_y]
+                v_hits = probe(v_points)
+                if not any(v_hits):
+                    continue
+                cols_hits = [(yy, ref) for (px, yy), ref in zip(v_points, v_hits) if ref]
+            else:
+                first_i = next(i for i, h in enumerate(v_hits) if h)
+                last_i = max(i for i, h in enumerate(v_hits) if h)
+                top_hi = v_points[first_i][1]
+                if first_i > 0:
+                    lo_y, hi_y = v_points[first_i - 1][1], v_points[first_i][1]
+                    while hi_y - lo_y > 1:
+                        mid = (lo_y + hi_y) // 2
+                        if probe([(x + 2, mid)])[0]:
+                            hi_y = mid
+                        else:
+                            lo_y = mid
+                    top_hi = hi_y
+                bot_lo = v_points[last_i][1]
+                if last_i < len(v_points) - 1:
+                    lo_y, hi_y = v_points[last_i][1], v_points[last_i + 1][1]
+                    while hi_y - lo_y > 1:
+                        mid = (lo_y + hi_y) // 2
+                        if probe([(x + 2, mid)])[0]:
+                            lo_y = mid
+                        else:
+                            hi_y = mid
+                    bot_lo = lo_y
+                cols_hits = [(yy, ref) for yy, ref in zip((top_hi, bot_lo),
+                                                          probe([(x + 2, top_hi), (x + 2, bot_lo)])) if ref]
+            if not cols_hits:
                 continue
-            py = left[0][2]
-            across = under(table, [(px, py) for px in (*range(x + 2, x + w - 2, 16), x + w - 2)])
-            rows, cols = [p[0] for p in left], [p[1] for p in left + across]
+            probe_y = cols_hits[0][0]
+
+            # Horizontal: find the leftmost and rightmost visible columns on a visible row.
+            h_points = [(xx, probe_y) for xx in [x + 2, x + (w // 4), x + (w // 2), x + (3 * w // 4), x + w - 2]]
+            h_hits = probe(h_points)
+            if any(h_hits):
+                first_i = next(i for i, h in enumerate(h_hits) if h)
+                last_i = max(i for i, h in enumerate(h_hits) if h)
+                left_hi = h_points[first_i][0]
+                if first_i > 0:
+                    lo_x, hi_x = h_points[first_i - 1][0], h_points[first_i][0]
+                    while hi_x - lo_x > 1:
+                        mid = (lo_x + hi_x) // 2
+                        if probe([(mid, probe_y)])[0]:
+                            hi_x = mid
+                        else:
+                            lo_x = mid
+                    left_hi = hi_x
+                right_lo = h_points[last_i][0]
+                if last_i < len(h_points) - 1:
+                    lo_x, hi_x = h_points[last_i][0], h_points[last_i + 1][0]
+                    while hi_x - lo_x > 1:
+                        mid = (lo_x + hi_x) // 2
+                        if probe([(mid, probe_y)])[0]:
+                            lo_x = mid
+                        else:
+                            hi_x = mid
+                    right_lo = lo_x
+                for px in (left_hi, right_lo):
+                    ref = probe([(px, probe_y)])[0]
+                    if ref:
+                        cols_hits.append((probe_y, ref))
+            else:
+                dense_x = [*range(x + 2, x + w - 2, 16), x + w - 2]
+                h_points = [(xx, probe_y) for xx in dense_x]
+                h_hits = probe(h_points)
+                for (px, py), ref in zip(h_points, h_hits):
+                    if ref:
+                        cols_hits.append((py, ref))
+
+            refs = list(dict.fromkeys(ref for _, ref in cols_hits))
+            where = self._ask(refs, *self.prop("Position", A + "TableCell"), end=end)
+            hit_cells = {}
+            for ref, w_rc in where.items():
+                if w_rc:
+                    hit_cells[(w_rc[0][0], w_rc[0][1])] = ref
+            if not hit_cells:
+                continue
+            rows = [rc[0] for rc in hit_cells]
+            cols = [rc[1] for rc in hit_cells]
             wanted = [(r, c) for r in range(min(rows), max(rows) + 1) for c in range(min(cols), max(cols) + 1)]
             wanted = wanted[: max(0, max_bulk - total)]
+            missing = [rc for rc in wanted if rc not in hit_cells]
             got = self.many(
-                [(table, A + "Table", "GetAccessibleAt", GLib.Variant("(ii)", rc)) for rc in wanted],
+                [(table, A + "Table", "GetAccessibleAt", GLib.Variant("(ii)", rc)) for rc in missing],
                 ms=_left_ms(end))
-            here = [(tuple(g[0]), rc) for g, rc in zip(got, wanted) if g and not g[0][1].endswith("/null")]
+            for g, rc in zip(got, missing):
+                if g and not g[0][1].endswith("/null"):
+                    hit_cells[rc] = tuple(g[0])
+            here = [(hit_cells[rc], rc) for rc in wanted if rc in hit_cells]
             if here:
                 seen[table] = here
                 self.cell_of.update({c: table for c, _ in here})
                 total += len(here)
         return seen
 
+    def _sample_view(self, obj, view, max_bulk: int, end: float) -> list:
+        """Items of a huge icon view or list box on screen, by hit testing inside its box. No child list is
+        asked for: on GTK 3 that would build all 20 000 items."""
+        boxes = self._ask([obj, view], A + "Component", "GetExtents", GLib.Variant("(u)", (1,)), end=end)
+        win = boxes[obj][0] if boxes[obj] else None
+        box = boxes[view][0] if boxes[view] else None
+        if not box or len(box) != 4:
+            return []
+        if box[2] > 0 and box[3] > 0:
+            self._boxes[view] = tuple(box)
+        x, y, w, h = box
+        if win:
+            x1, y1 = min(x + w, win[0] + win[2]), min(y + h, win[1] + win[3])
+            x, y = max(x, win[0]), max(y, win[1])
+            w, h = x1 - x, y1 - y
+        if w < 4 or h < 4 or max_bulk <= 0:
+            return []
+
+        def hit(points) -> list:
+            got = self.many(
+                [(view, A + "Component", "GetAccessibleAtPoint", GLib.Variant("(iiu)", (px, py, 1)))
+                 for px, py in points], ms=_left_ms(end))
+            out = []
+            for reply in got:
+                if not reply or reply[0][1].endswith("/null"):
+                    continue
+                ref = tuple(reply[0])
+                if ref != view and ref not in out:
+                    out.append(ref)
+            return out
+
+        first = hit([(x + 2, y + 2), (x + w // 2, y + h // 2), (x + w - 2, y + 2),
+                     (x + 2, y + h - 2), (x + w - 2, y + h - 2)])
+        if not first:
+            return []
+        if len(first) >= max_bulk:
+            self.up.update({o: view for o in first[:max_bulk]})
+            return first[:max_bulk]
+        ext = self._ask([first[0]], A + "Component", "GetExtents", GLib.Variant("(u)", (1,)), end=end)
+        item = ext.get(first[0])
+        if item and item[0] and item[0][2] > 0 and item[0][3] > 0:
+            sx = max(12, int(item[0][2] * 0.8))
+            sy = max(12, int(item[0][3] * 0.8))
+        else:
+            sx = sy = 32
+        xs = [*range(x + 2, max(x + 3, x + w - 2), sx), x + w - 2]
+        ys = [*range(y + 2, max(y + 3, y + h - 2), sy), y + h - 2]
+        points = [(px, py) for py in ys for px in xs]
+        if len(points) > SAMPLE_POINTS:  # an unknown tiny item: keep the budget bounded by widening the grid
+            factor = (len(points) / SAMPLE_POINTS) ** 0.5
+            xs = xs[:: max(1, round(factor))]
+            ys = ys[:: max(1, round(factor))]
+            points = [(px, py) for py in ys for px in xs]
+        items = list(first)
+        for ref in hit(points):
+            if ref not in items:
+                items.append(ref)
+            if len(items) >= max_bulk:
+                break
+        self.up.update({o: view for o in items})
+        return items[:max_bulk]
+
     def _closed_tables(self, obj, closed: list, max_bulk: int, end: float) -> list:
         """What the careful walk did not open, where it is a table: its column headers and the cells on
-        screen, both asked for one by one."""
+        screen, both asked for one by one. Huge icon views and list boxes are sampled the same way."""
         if not closed:
             return []
         kinds = self._ask(closed, A + "Accessible", "GetInterfaces", end=end)
         tables = [o for o, k in kinds.items() if k and A + "Table" in k[0]]
-        if not tables:
-            return []
-        seen = self._cells_in_view(obj, tables, max_bulk, end)
-        sizes = self.many(
-            [(t, *self.prop(n, A + "Table")) for t in tables for n in ("NRows", "NColumns")], ms=_left_ms(end)
-        )
-        for t, rows, cols in zip(tables, sizes[::2], sizes[1::2]):
-            if rows and cols and rows[0] * cols[0] > len(seen.get(t, ())):
-                self.bulk_cut = True  # there is more than what was read
+        views = [o for o in dict.fromkeys(closed)
+                 if o not in tables and self._known_roles.get(o) in SAMPLE_VIEW_ROLES]
+        seen = self._cells_in_view(obj, tables, max_bulk, end) if tables else {}
+        total = sum(len(here) for here in seen.values())
+        if tables:
+            sizes = self.many(
+                [(t, *self.prop(n, A + "Table")) for t in tables for n in ("NRows", "NColumns")], ms=_left_ms(end)
+            )
+            for t, rows, cols in zip(tables, sizes[::2], sizes[1::2]):
+                if rows and cols and rows[0] * cols[0] > len(seen.get(t, ())):
+                    self.bulk_cut = True  # there is more than what was read
         heads = self.many(
             [(t, A + "Table", "GetColumnHeader", GLib.Variant("(i)", (c,)))
              for t, here in seen.items() for c in sorted({rc[1] for _, rc in here})],
             ms=_left_ms(end),
-        )
-        heads = [tuple(h[0]) for h in heads if h and not h[0][1].endswith("/null")]
-        states = self._ask(heads, A + "Accessible", "GetState", end=end)  # a table may hide its headers
-        found = [h for h in heads if states[h] and states[h][0][0] & STATE_SHOWING]
-        return found + self._with_renderers([c for here in seen.values() for c, _ in here], end)
+        ) if seen else []
+        head_objs = [tuple(h[0]) for h in heads if h and not h[0][1].endswith("/null")]
+        # Map each requested column header back to its table (in the same order as ``heads``).
+        columns = [(t, c) for t, here in seen.items() for c in sorted({rc[1] for _, rc in here})]
+        head_parent = {tuple(h[0]): t for h, (t, _) in zip(heads, columns) if h and not h[0][1].endswith("/null")}
+        states = self._ask(head_objs, A + "Accessible", "GetState", end=end) if head_objs else {}
+        self._known_states.update({h: st[0] for h, st in states.items() if st})
+        found = [h for h in head_objs if states[h] and states[h][0][0] & STATE_SHOWING]
+        self.up.update({h: head_parent[h] for h in found if h in head_parent})
+        sampled = []
+        for view in views:
+            items = self._sample_view(obj, view, max(0, max_bulk - total), end)
+            if items:
+                sampled += items
+                total += len(items)
+            if view in self._wide_views:
+                self.bulk_cut = True
+        return found + self._with_renderers([c for here in seen.values() for c, _ in here], end) + sampled
 
     def _careful(
         self, obj, app: str, end: float, max_bulk: int, max_nodes: int = 700
@@ -873,6 +1131,8 @@ class AtspiClient:
                 n, role, state = got[3 * i: 3 * i + 3]
                 if not (n and role and state):
                     continue
+                self._known_roles[o] = role[0]
+                self._known_states[o] = state[0]
                 if o == obj:
                     file_dialog = role[0] == ROLE_FILE_CHOOSER
                 if role[0] == ROLE_MENU_BAR:
@@ -888,6 +1148,8 @@ class AtspiClient:
                         self.doc_text.add(o)
                 elif n[0] > 0:
                     closed.append(o)
+                    if n[0] > WIDE_NODE:
+                        self._wide_views.add(o)
             kids_list = self.many(
                 [(o, A + "Accessible", "GetChildren", None) for o in open_], ms=_left_ms(end)
             )
@@ -1013,8 +1275,11 @@ class AtspiClient:
             self._connect()
             self.gave_up.clear()
             self.doc_text, self.cell_of, self.up, self.origin = set(), {}, {}, None
+            self._known_roles, self._known_states = {}, {}
+            self._boxes, self._wide_views, self._window = {}, set(), None
             self.csd = csd
             obj = self.find_window(window)
+            self._window = obj
         except Exception as e:  # GLib.Error (e.g. NameHasNoOwner on Registry), RuntimeError
             snap.note = f"AT-SPI bus unreachable: {e}"
             return snap
@@ -1027,7 +1292,17 @@ class AtspiClient:
             inside += self._collect(menu, app, seen_only, max_bulk=max_elements)
             walked, bulk_cut = walked or self.walked, bulk_cut or self.bulk_cut
             tree, cut = {**tree, **self.tree}, cut or self.cut
-        found = self._collect(obj, app, seen_only, max_bulk=max_elements)
+        sampled = (
+            seen_only and not should_walk_carefully(app, self.heavy)
+            and self._wide_gtk3_view(obj, time.perf_counter() + PROBE_S)
+        )
+        if sampled:
+            # Huge GTK 3 folder views: walking the window's handful of containers and hit-testing the view
+            # is far cheaper than Collection.GetMatches, which traverses all 20 000 rows in the application.
+            self.walked, self.bulk_cut, self.cut, self.tree = False, False, False, {}
+            found = self._careful(obj, app, time.perf_counter() + BUDGET, max_elements)
+        else:
+            found = self._collect(obj, app, seen_only, max_bulk=max_elements)
         self.walked, self.bulk_cut = walked or self.walked, bulk_cut or self.bulk_cut
         self.tree, self.cut = {**tree, **self.tree}, cut or self.cut
         popup, found = set(inside), inside + found
@@ -1050,17 +1325,27 @@ class AtspiClient:
         qt = self._toolkits.get(obj[0], ("",))[0] == "qt"  # asked while collecting
         by_screen = qt and self.screen_coords
         ext_arg = GLib.Variant("(u)", (0 if by_screen else 1,))
+        known_roles = {**self._known_roles, **{o: v[0] for o, v in self.tree.items()}}
         calls = []
         for o in found:
-            calls += [
-                (o, *self.prop("Name")),
-                (o, A + "Accessible", "GetRole", None),
-                (o, A + "Component", "GetExtents", ext_arg),
-            ]
+            role = known_roles.get(o)
+            if role is None or role in ROLE_NAMES or role in DOCUMENT_ROLES or role == ROLE_LABEL:
+                calls.append((o, *self.prop("Name")))
+            if role is None:
+                calls.append((o, A + "Accessible", "GetRole", None))
+            calls.append((o, A + "Component", "GetExtents", ext_arg))
         calls.append((obj, A + "Component", "GetExtents", ext_arg))
-        known = [c[2] == "GetRole" and c[0] in self.tree for c in calls]  # the GTK 4 walk already asked
-        rest = iter(self.many([c for c, k in zip(calls, known) if not k], ms=_left_ms(end)))
-        got = [(self.tree[c[0]][0],) if k else next(rest) for c, k in zip(calls, known)]
+        rest = iter(self.many(calls, ms=_left_ms(end)))
+        got = []
+        for o in found:
+            role = known_roles.get(o)
+            if role is None or role in ROLE_NAMES or role in DOCUMENT_ROLES or role == ROLE_LABEL:
+                name_r = next(rest)
+            else:
+                name_r = ("",)
+            role_r = (role,) if role is not None else next(rest)
+            got += [name_r, role_r, next(rest)]
+        got.append(next(rest))
         if self.timed_out:
             self._give_up(app)
         win_ext = got[-1][0] if got[-1] else None
@@ -1075,6 +1360,8 @@ class AtspiClient:
         for i, o in enumerate(found):
             name_r, role_r, ext_r = got[3 * i: 3 * i + 3]
             ext = self._placed(ext_r[0]) if ext_r and placed else None
+            if ext and len(ext) == 4 and ext[2] > 0 and ext[3] > 0:
+                self._boxes[o] = tuple(ext)
             if name_r and role_r and role_r[0] == ROLE_LABEL and ext:
                 labels.append((str(name_r[0] or "").strip(), ext, o))
             in_doc = o in self.doc_text
@@ -1097,7 +1384,7 @@ class AtspiClient:
         # only now: a table brings many cells that are dropped
         states = {**known, **self._states([r[4] for r in raw if r[4] not in known], end)}
         captioned = self._name_from_text(raw, end)
-        whole = self.walked or should_walk_carefully(app, self.heavy)  # then every label was already read
+        whole = self.walked or should_walk_carefully(app, self.heavy) or bool(self._wide_views)  # labels already read
         named = self._name_unnamed(raw, states, obj, labels if whole else None, end)
         extra: dict = {} if self.tree else self._name_rows(raw, states, end, obj)
         named.update(self._name_switches(raw, end, extra, obj))
@@ -1165,7 +1452,15 @@ class AtspiClient:
         return bool(ext) and (NOWHERE in ext[:2] or (r[1] in BULK_ROLES and (ext[2] <= 0 or ext[3] <= 0)))
 
     def _states(self, objs: list, end: float) -> dict:
-        return {o: st[0] for o, st in self._ask(objs, A + "Accessible", "GetState", end=end).items() if st}
+        objs = list(dict.fromkeys(objs))
+        known = {o: self._known_states[o] for o in objs if o in self._known_states}
+        missing = [o for o in objs if o not in self._known_states]
+        if missing:
+            read = {o: st[0] for o, st in
+                    self._ask(missing, A + "Accessible", "GetState", end=end).items() if st}
+            self._known_states.update(read)
+            known.update(read)
+        return known
 
     def _drop_hidden(self, raw: list, end: float) -> list:
         states = self._states([r[4] for r in raw if r[1] in SHOWN_ONLY_ROLES], end)
@@ -1244,20 +1539,32 @@ class AtspiClient:
         new = [o for o in holders if o not in known]
         unplaced = [o for o in new if o not in self.up]
         ext_arg = GLib.Variant("(u)", (1 if self.origin is None else 0,))
-        got = self.many([(o, A + "Component", "GetExtents", ext_arg) for o in holders]
-                        + [(o, A + "Accessible", "GetRole", None) for o in new]
+        missing_boxes = [o for o in holders if o not in self._boxes]
+        missing_roles = [o for o in new if o not in self._known_roles]
+        got = self.many([(o, A + "Component", "GetExtents", ext_arg) for o in missing_boxes]
+                        + [(o, A + "Accessible", "GetRole", None) for o in missing_roles]
                         + [(o, *self.prop("Parent")) for o in unplaced], ms=_left_ms(end))
-        got, kinds, ups = got[:len(holders)], got[len(holders):len(holders) + len(new)], got[len(holders) + len(new):]
-        boxes = {o: self._placed(g[0]) for o, g in zip(holders, got) if g and g[0][2] > 0 and g[0][3] > 0}
-        roles = {**dict.fromkeys(known, ROLE_TABLE_CELL), **{o: g[0] for o, g in zip(new, kinds) if g}}
+        ext_replies = got[:len(missing_boxes)]
+        kind_replies = got[len(missing_boxes):len(missing_boxes) + len(missing_roles)]
+        up_replies = got[len(missing_boxes) + len(missing_roles):]
+        for o, g in zip(missing_boxes, ext_replies):
+            if g and g[0] and len(g[0]) == 4 and g[0][2] > 0 and g[0][3] > 0:
+                self._boxes[o] = tuple(self._placed(g[0]))
+        boxes = {o: self._boxes[o] for o in holders if o in self._boxes}
+        roles = {**dict.fromkeys(known, ROLE_TABLE_CELL),
+                 **{o: self._known_roles[o] for o in new if o in self._known_roles},
+                 **{o: g[0] for o, g in zip(missing_roles, kind_replies) if g}}
         above = {**known, **{o: self.up[o] for o in new if o in self.up},
-                 **{o: tuple(g[0]) for o, g in zip(unplaced, ups) if g and g[0]}}
+                 **{o: tuple(g[0]) for o, g in zip(unplaced, up_replies) if g and g[0]}}
         # A column with an icon and a text: the cell read sits in a nameless cell, and that one in the table
         table_of = {o: above[o] for o in holders if roles.get(o) == ROLE_TABLE_CELL and o in above}
         more = [o for o in dict.fromkeys(table_of.values()) if o not in boxes]
         if more:
             asked = self._ask(more, A + "Component", "GetExtents", ext_arg, end=end)
-            boxes.update({o: self._placed(g[0]) for o, g in asked.items() if g and g[0][2] > 0 and g[0][3] > 0})
+            for o, g in asked.items():
+                if g and g[0] and len(g[0]) == 4 and g[0][2] > 0 and g[0][3] > 0:
+                    self._boxes[o] = tuple(self._placed(g[0]))
+            boxes.update({o: self._boxes[o] for o in more if o in self._boxes})
         for view in (o for o in holders if roles.get(o) == ROLE_LAYERED_PANE and o in boxes and o in above):
             icons = [r for r in cells if parent.get(r[4]) == view and r[2] and r[2][0] != NOWHERE]
             self._unscroll_icons(icons, boxes[view], above[view], end)
@@ -1457,13 +1764,25 @@ class AtspiClient:
             text = texts if isinstance(texts, str) else " ".join(str(t or "") for t in texts)
             return " ".join(text.split())[:120]
 
+        named_children = {self.cell_of.get(r[4]) for r in raw if r[0] and r[4] in self.cell_of}
         rows = [r for r in raw if not r[0] and r[1] in ROLE_ROW_ROLES and r[2] and r[2][2] > 0
-                and r[2][3] > 0 and r[4] in states and states[r[4]][0] & STATE_SHOWING][:MAX_NAMELESS_ROWS]
+                and r[2][3] > 0 and r[4] in states and states[r[4]][0] & STATE_SHOWING
+                and r[4] not in named_children][:MAX_NAMELESS_ROWS]
         if not rows:
             return {}
-        ups = self._ask([r[4] for r in rows], *self.prop("Parent"), end=end)
-        ups = {o: tuple(p[0]) for o, p in ups.items() if p and p[0]}
-        roles = self._ask(list(dict.fromkeys(ups.values())), A + "Accessible", "GetRole", end=end)
+        known_up = {r[4]: self.up.get(r[4]) or self.cell_of.get(r[4]) for r in rows}
+        missing = [r[4] for r in rows if not known_up.get(r[4])]
+        if missing:
+            asked = self._ask(missing, *self.prop("Parent"), end=end)
+            for o, p in asked.items():
+                if p and p[0]:
+                    known_up[o] = tuple(p[0])
+        ups = {o: p for o, p in known_up.items() if p}
+        parents = list(dict.fromkeys(ups.values()))
+        roles = {p: self._known_roles[p] for p in parents if p in self._known_roles}
+        missing_roles = [p for p in parents if p not in roles]
+        if missing_roles:
+            roles.update(self._ask(missing_roles, A + "Accessible", "GetRole", end=end))
         holders = {o for o, role in roles.items() if role and role[0] in ROLE_ROW_HOLDERS}
         labels_by_holder: dict = {}
         for holder in holders:
@@ -1478,10 +1797,14 @@ class AtspiClient:
         def from_window() -> list:
             nonlocal window_labels
             if window_labels is None:
-                try:
-                    window_labels = self._labels(obj, end) if obj is not None else []
-                except Exception:
+                # GetMatches on a window that holds a huge view would walk every row again.
+                if obj is None or self._wide_views:
                     window_labels = []
+                else:
+                    try:
+                        window_labels = self._labels(obj, end)
+                    except Exception:
+                        window_labels = []
             return window_labels
 
         # what a control of its own says (a button in the row) is not the row's name; labels are text, not controls
@@ -1761,6 +2084,8 @@ class AtspiClient:
 
     def _labels(self, obj, end: float) -> list:
         """``(text, extents, object)`` of the labels showing in a window that was not walked."""
+        if obj in self._wide_views or (self._wide_views and obj == self._window):
+            return []
         try:
             got = self.call(obj, A + "Collection", "GetMatches", self._rule(True, (ROLE_LABEL,), MAX_LABELS),
                             ms=_left_ms(end))
