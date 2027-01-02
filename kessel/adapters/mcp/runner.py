@@ -651,6 +651,8 @@ class RunContext:
     last_click_text: dict[str, Any] | None = None  # args of the last successful visual click_text
     auto_maximized_window_id: str | None = None  # window we maximized and must restore
     maximize_temporarily: bool = False  # proactively maximize a narrow tiled window once per batch
+    maximize_attempted: bool = False  # this click_text already tried the narrow-window maximize retry
+    click_had_structure: bool = False  # the failed click_text search had a structured/CDP snapshot to trust
     cdp_target_id: str | None = None  # CDP tab the last open_url drove (window titles lag while it loads)
     input_since_bind: bool = False  # input went to the pinned window: a dialog / new window may be coming
     dialog_pending: bool = False  # the last input may still be opening or closing a dialog
@@ -1323,12 +1325,34 @@ class MtpRunner:
             entry = self.ctx.ocr_cache.get(self._ocr_key(png, engine))
         return entry[1] if entry else None
 
+    @staticmethod
+    def _plain_word_query(query: str) -> bool:
+        """A query of ordinary ASCII words (no digits, symbols or short unit tokens): the enlarged tesseract
+        pass exists for tiny numbers/units and adds latency, not hits, when two reads already scanned well."""
+        tokens = (query or "").strip().split()
+        return (bool(tokens) and sum(len(t) for t in tokens) >= 3
+                and all(t.isascii() and t.isalpha() for t in tokens))
+
+    @staticmethod
+    def _ocr_clearly_scanned(lines: list[Any]) -> bool:
+        """Enough real text came back that an OCR miss is meaningful, not a blank/loading/failed read."""
+        texts = [str(_field(ln, "text", "") or "").strip() for ln in lines]
+        texts = [t for t in texts if t]
+        if not texts:
+            return False
+        letters = sum(sum(c.isalnum() for c in t) for t in texts)
+        return (len(texts) >= 2 and letters >= 8) or letters >= 16
+
     def _find_with_fallback(self, match: str) -> list[dict[str, Any]]:
         """Try current OCR lines first; on a miss, re-read once with neural RapidOCR and once with Tesseract on
         an enlarged image (best-effort; numbers and units gain most). Reads that do not miss never pay for it.
 
         The two fallback engines are independent, so when both are needed they run concurrently and their
         results are cached under their own keys; hits are always decided in priority order (rapidocr first).
+
+        When the screen was already clearly read and ``match`` is plain ASCII words, the enlarged pass is
+        skipped after RapidOCR: it is there for tiny numbers/units, not ordinary words. Sparse reads and
+        queries with digits, symbols or very short tokens still run it, preserving full accuracy.
         """
         if hits := self._find(match):
             return hits
@@ -1339,21 +1363,49 @@ class MtpRunner:
         engines = tuple(e for e in ("rapidocr", "tesseract_x2") if e != used)
         if not engines:
             return []
+
+        def outcome_of(engine: str) -> tuple[list[Any], list[dict[str, Any]]] | None:
+            try:
+                fetched = self._ocr_result(png, engine=engine)
+            except Exception:  # best-effort: a missing/broken engine never blocks the other one
+                return None
+            if fetched is None:
+                return None
+            return self._normalize_ocr(fetched[0])
+
+        def hits_of(outcome: tuple[list[Any], list[dict[str, Any]]] | None) -> list[dict[str, Any]]:
+            if outcome is None or not outcome[1]:
+                return []
+            self.ctx.last_ocr_raw, self.ctx.last_ocr_lines = outcome
+            return self._find(match)
+
+        if self._plain_word_query(match) and self._ocr_clearly_scanned(self.ctx.last_ocr_lines):
+            if used == "rapidocr":
+                return []  # RapidOCR already read this frame clearly and missed the plain words
+            if "rapidocr" in engines:
+                outcome = outcome_of("rapidocr")
+                if hits := hits_of(outcome):
+                    return hits
+                if outcome is not None and outcome[1] and self._ocr_clearly_scanned(outcome[1]):
+                    return []  # a second clear scan missed too: enlarged tesseract will not help words
+                if "tesseract_x2" not in engines:
+                    return []
+                # RapidOCR unavailable/sparse: fall through to the enlarged last resort.
+            if "tesseract_x2" in engines:
+                return hits_of(outcome_of("tesseract_x2"))
+            return []
+
         outcomes: dict[str, tuple[list[Any], list[dict[str, Any]]]] = {}
         outcomes_lock = threading.Lock()
         started = {engine: threading.Event() for engine in engines}
 
         def work(engine: str) -> None:
             started[engine].set()
-            try:
-                fetched = self._ocr_result(png, engine=engine)
-            except Exception:  # best-effort: a missing/broken engine never blocks the other one
+            outcome = outcome_of(engine)
+            if outcome is None:
                 return
-            if fetched is None:
-                return
-            kept, lines = self._normalize_ocr(fetched[0])
             with outcomes_lock:
-                outcomes[engine] = (kept, lines)
+                outcomes[engine] = outcome
 
         threads = []
         for engine in engines:
@@ -1364,14 +1416,7 @@ class MtpRunner:
         for thread in threads:
             thread.join()
         for engine in engines:  # deterministic priority: rapidocr hit wins over tesseract_x2
-            if (outcome := outcomes.get(engine)) is None:
-                continue
-            kept, lines = outcome
-            if not lines:
-                continue
-            self.ctx.last_ocr_raw = kept
-            self.ctx.last_ocr_lines = lines
-            if hits := self._find(match):
+            if hits := hits_of(outcomes.get(engine)):
                 return hits
         return []
 
@@ -1441,10 +1486,12 @@ class MtpRunner:
             lines.append(f"note: {snap.note}")
         return "\n".join(lines)
 
-    def _add_ocr(self, snap: Snapshot, why: str = "few accessible controls") -> int | None:
-        """Keep the controls of the read and append what OCR sees; None if that could not be done."""
+    def _add_ocr(self, snap: Snapshot, why: str = "few accessible controls",
+                 png: bytes | None = None) -> int | None:
+        """Keep the controls of the read and append what OCR sees; None if that could not be done. ``png``: a
+        frame just captured for this same check, so it is not shot again."""
         try:
-            png = self._capture_fresh()
+            png = self._capture_fresh() if png is None else png
             lines = self._ocr(png)
         except Exception:  # the structured read stands on its own
             return None
@@ -1514,12 +1561,13 @@ class MtpRunner:
         self._append_ocr(snap, "area without readable controls", lines)
         return len(lines)
 
-    def _read_ocr_too(self) -> bool:
-        """Before saying a text is not there: add OCR of the window to a read that had none. True if it did."""
+    def _read_ocr_too(self, png: bytes | None = None) -> bool:
+        """Before saying a text is not there: add OCR of the window to a read that had none. True if it did.
+        ``png``: a frame just captured for this check, reused instead of taking a second shot."""
         snap = self.ctx.last_snapshot
         if self.ctx.ocr_fresh or self.ctx.screen_dirty or snap is None or not self._has_ocr():
             return False
-        return self._add_ocr(snap, "the controls alone do not tell") is not None
+        return self._add_ocr(snap, "the controls alone do not tell", png) is not None
 
     def _cdp_active(self) -> bool:
         """CDP is enabled and the pinned window is a browser: its DOM beats OCR (engram must not skip it)."""
@@ -2060,6 +2108,7 @@ class MtpRunner:
 
     def _op_click_text(self, a: dict[str, Any]) -> str:
         self.ctx.last_click_text = None
+        self.ctx.maximize_attempted = False
         self._settle_dialogs()
         self._use_window(a["window"])
         if a["window"] is None:
@@ -2087,10 +2136,14 @@ class MtpRunner:
         # exceed NARROW_WINDOW_MAX_WIDTH on a 960px tiled window with browser zoom < 100% (e.g. 1060 CSS px).
         width = (int(win.rect.w) if (win and win.rect and win.rect.w)
                  else (ctx.size[0] if ctx.size else 0))
-        if (ctx.auto_maximized_window_id is not None or wid is None or not 0 < width < NARROW_WINDOW_MAX_WIDTH
+        if (ctx.maximize_attempted or ctx.auto_maximized_window_id is not None
+                or not ctx.click_had_structure  # an OCR-only miss with no controls to reflow does not gain
+                or wid is None or not 0 < width < NARROW_WINDOW_MAX_WIDTH
                 or self.engine.blocking_modal(wid) is not None
-                or not callable(getattr(self.engine, "toggle_maximize", None))
-                or not self.engine.toggle_maximize(wid).ok):
+                or not callable(getattr(self.engine, "toggle_maximize", None))):
+            return False
+        ctx.maximize_attempted = True  # even a no-growth try must not loop from the outer retry
+        if not self.engine.toggle_maximize(wid).ok:
             return False
         self._sleep(MAXIMIZE_SETTLE_S)
         win = self.engine.resolve_window(wid)
@@ -2127,6 +2180,7 @@ class MtpRunner:
                 if not (target is not None and target.role in _COMMAND_ROLES
                         and not is_answer(target.label) and not judged_by_screen(target.label)):
                     self.ctx.last_snapshot = None
+        self.ctx.click_had_structure = self.ctx.last_snapshot is not None or self._cdp_active()
         target = None
         if self.ctx.last_snapshot is not None:
             try:
@@ -2198,7 +2252,8 @@ class MtpRunner:
     def _click_ocr(self, a: dict[str, Any], match: str, app: str, anchor_key: str, had_anchor: bool) -> str:
         self._require_foreground("click_text", a["delivery_mode"])  # OCR clicks move the real pointer
 
-        if self.ctx.screen_dirty or self.ctx.ocr_partial or not self.ctx.last_ocr_lines:
+        if (self.ctx.screen_dirty or self.ctx.ocr_partial
+                or not (self.ctx.last_ocr_lines or self.ctx.ocr_fresh)):
             self._read_visual(include_image=False)
         hits = self._find_with_fallback(match)
         if not hits:
@@ -2614,9 +2669,10 @@ class MtpRunner:
             due = self._clock() >= deadline or (mode != "structured" and self._clock() >= last_ocr + every)
             if not self.ctx.ocr_fresh and self._has_ocr() and ((found and absent) or (not found and due)):
                 now = (found and absent) or self._clock() >= deadline
-                if now or self._capture_or_none() != seen:
+                shot = None if now else self._capture_or_none()
+                if now or shot != seen:
                     last_ocr = self._clock()
-                    if self._read_ocr_too():
+                    if self._read_ocr_too(shot):
                         seen = self.ctx.last_png_bytes
                         found = not want or self._says(want)
                         absent = gone and not self._says(gone)

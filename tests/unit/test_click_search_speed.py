@@ -11,7 +11,8 @@ from unittest import mock
 from kessel import perception as P
 from kessel.adapters.mcp.runner import default_find_text_matches
 from kessel.core.types import Element
-from tests.unit.test_mtp_runner import ORIGIN, T3_ID, FakePerception, OpaqueAppDriver, make_runner
+from tests.unit.test_mtp_runner import (
+    ORIGIN, T3_ID, FakePerception, MaximizeDriver, OpaqueAppDriver, make_runner)
 
 
 def _line(text: str, x: float = 10, y: float = 10) -> dict:
@@ -216,6 +217,155 @@ class ColouredFillReuseTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)  # the coloured rectangles are read once per frame
         self.assertEqual([l.text for l in first], ["Listo"])
         self.assertEqual([l.text for l in second], ["Listo"])
+
+
+RICH_LINES = [
+    _line("Nuevo", 20, 30),
+    _line("Abrir", 20, 60),
+    _line("Guardar como", 20, 90),
+]
+
+
+class TimedRichPerception(FakePerception):
+    """Simulated latency per OCR engine, with rich realistic lines so plain-word searches can be judged."""
+
+    def __init__(self, responses):
+        super().__init__()
+        self.responses = responses
+        self.ocr_calls: list[str | None] = []
+        self._lock = threading.Lock()
+
+    def ocr_png(self, png_bytes, engine=None):
+        key = engine or "auto"
+        with self._lock:
+            self.ocr_calls.append(engine)
+        lines, used, delay = self.responses.get(key, self.responses["auto"])
+        if delay:
+            time.sleep(delay)
+        return [dict(line) for line in lines], used
+
+    def find_text_matches(self, lines, query):
+        return default_find_text_matches(lines, query)
+
+
+class FailedSearchMetricsTest(unittest.TestCase):
+    """Exact captures, OCR passes and simulated latency on a failed click_text search: BEFORE vs AFTER."""
+
+    def _run(self, match, *, auto_used="tesseract", rapid_lines=None, x2_lines=None, x2_delay=0.35):
+        driver = OpaqueAppDriver(elements=[Element(0, "push button", label)
+                                           for label in ("Nuevo", "Abrir", "Guardar", "Ayuda")])
+        perception = TimedRichPerception({
+            "auto": (RICH_LINES, auto_used, 0.01),
+            "rapidocr": (RICH_LINES if rapid_lines is None else rapid_lines, "rapidocr", 0.01),
+            "tesseract_x2": (RICH_LINES if x2_lines is None else x2_lines, "tesseract_x2", x2_delay),
+        })
+        inspected = []
+        runner = make_runner(driver, perception=perception)
+        real_inspect = runner.engine.inspect
+        runner.engine.inspect = lambda *a, **kw: inspected.append(1) or real_inspect(*a, **kw)
+        start = time.monotonic()
+        out = runner.run([{"op": "focus", "window": T3_ID},
+                          {"op": "read_screen", "mode": "structured"},
+                          {"op": "click_text", "match": match}], return_image="never")
+        elapsed = time.monotonic() - start
+        return out, driver, perception, inspected, elapsed
+
+    def test_failed_plain_search_metrics_before_vs_after(self):
+        # AFTER: the screen was clearly read and the query is plain ASCII words: RapidOCR alone, no enlarged
+        # tesseract pass -> 1 capture, 1 inspect, 2 OCR passes, simulated latency ~0.02 s instead of ~0.36 s.
+        after, driver_after, perception_after, inspected_after, elapsed_after = self._run("NonExistent")
+        self.assertEqual(after["error_code"], "text_not_found")
+        self.assertEqual(driver_after.captures, 1)
+        self.assertEqual(len(inspected_after), 1)
+        self.assertEqual(len(perception_after.ocr_calls), 2)
+        self.assertEqual(perception_after.ocr_calls, [None, "rapidocr"])
+
+        # BEFORE-equivalent path: a query with a digit/symbol still needs tesseract_x2 (tiny numbers/units),
+        # so it pays 3 OCR passes and its simulated latency; everything else is identical.
+        before, driver_before, perception_before, inspected_before, elapsed_before = self._run("NonExistent 5")
+        self.assertEqual(before["error_code"], "text_not_found")
+        self.assertEqual(driver_before.captures, 1)
+        self.assertEqual(len(inspected_before), 1)
+        self.assertEqual(len(perception_before.ocr_calls), 3)
+        self.assertEqual(perception_before.ocr_calls, [None, "rapidocr", "tesseract_x2"])
+
+        self.assertLess(elapsed_after, 0.25, f"plain miss took {elapsed_after:.3f}s")
+        self.assertGreater(elapsed_before, 0.30, f"enlarged fallback miss took {elapsed_before:.3f}s")
+        self.assertGreater(elapsed_before, elapsed_after + 0.20)
+
+    def test_plain_words_already_scanned_by_rapidocr_skip_the_enlarged_pass(self):
+        out, driver, perception, _, elapsed = self._run("NonExistent", auto_used="rapidocr")
+        self.assertEqual(out["error_code"], "text_not_found")
+        self.assertEqual(driver.captures, 1)
+        self.assertEqual(perception.ocr_calls, [None])  # no tesseract_x2 on the same frame
+        self.assertLess(elapsed, 0.25)
+
+    def test_enlarged_pass_still_runs_for_tiny_numbers_and_units(self):
+        found = [*RICH_LINES, _line("15 %", 40, 50)]
+        out, driver, perception, _, _ = self._run("15 %", x2_lines=found, x2_delay=0.01)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(perception.ocr_calls, [None, "rapidocr", "tesseract_x2"])
+        self.assertEqual(len(driver.ops("click_xy")), 1)
+        self.assertEqual(driver.ops("click_xy")[0][2], ORIGIN[1] + 60.0)
+        # A short unit token is also kept on the enlarged path even with a rich screen.
+        found_unit = [*RICH_LINES, _line("15 mm", 40, 50)]
+        out, _, perception, _, _ = self._run("mm", x2_lines=found_unit, x2_delay=0.01)
+        self.assertTrue(out["ok"], out)
+        self.assertIn("tesseract_x2", perception.ocr_calls)
+
+    def test_sparse_rapidocr_miss_still_falls_through_to_enlarged_tesseract(self):
+        found = [*RICH_LINES, _line("NonExistent", 40, 50)]
+        out, _, perception, _, _ = self._run("NonExistent", rapid_lines=[_line("Otra")], x2_lines=found,
+                                             x2_delay=0.01)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(perception.ocr_calls, [None, "rapidocr", "tesseract_x2"])
+
+
+class OcrReuseAndMaximizeTest(unittest.TestCase):
+    def test_wait_text_does_not_capture_twice_to_check_ocr(self):
+        driver = OpaqueAppDriver(elements=[Element(0, "push button", label)
+                                           for label in ("Nuevo", "Abrir", "Guardar", "Ayuda")])
+        perception = TimedRichPerception({
+            "auto": ([_line("Found target", 20, 30)], "tesseract", 0.0),
+        })
+        runner = make_runner(driver, perception=perception)
+        clock = type("Clock", (), {"t": 0.0,
+                                   "now": lambda self: self.t,
+                                   "sleep": lambda self, s: setattr(self, "t", self.t + s)})()
+        runner._clock, runner._sleep = clock.now, clock.sleep
+        out = runner.run([{"op": "focus", "window": T3_ID},
+                          {"op": "wait_text", "contains": "Found target", "mode": "auto",
+                           "timeout_s": 5.0, "poll_ms": 400}], return_image="never")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(driver.captures, 1)  # one frame: the capture reused for the OCR check
+        self.assertEqual(perception.ocr_calls, [None])
+
+    def test_ocr_only_narrow_miss_does_not_trigger_maximize_retry(self):
+        driver = MaximizeDriver()  # narrow tiled window with a working toggle_maximize
+        perception = TimedRichPerception({
+            "auto": (RICH_LINES, "tesseract", 0.0),
+            "rapidocr": (RICH_LINES, "rapidocr", 0.0),
+            "tesseract_x2": (RICH_LINES, "tesseract_x2", 0.0),
+        })
+        out = make_runner(driver, perception=perception).run(
+            [{"op": "focus", "window": T3_ID}, {"op": "click_text", "match": "NonExistent"}],
+            return_image="never")
+        self.assertEqual(out["error_code"], "text_not_found")
+        self.assertEqual(driver.ops("toggle_maximize"), [])
+        self.assertEqual(driver.captures, 1)
+
+    def test_fresh_ocr_frame_with_no_lines_is_not_recaptured_by_click_text(self):
+        driver = OpaqueAppDriver(screen="blank")
+        perception = TimedRichPerception({
+            "auto": ([], "tesseract", 0.0),
+            "rapidocr": ([], "rapidocr", 0.0),
+            "tesseract_x2": ([], "tesseract_x2", 0.0),
+        })
+        out = make_runner(driver, perception=perception).run(
+            [{"op": "focus", "window": T3_ID}, {"op": "read_screen", "mode": "ocr"},
+             {"op": "click_text", "match": "NonExistent"}], return_image="never")
+        self.assertEqual(out["error_code"], "text_not_found")
+        self.assertEqual(driver.captures, 1)  # the fresh read's blank-OCR frame is reused, not re-shot
 
 
 if __name__ == "__main__":
