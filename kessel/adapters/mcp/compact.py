@@ -11,7 +11,7 @@ Element line (one per control)::
 * ``role`` is a short code whose original name is given once in the header legend
   (``roles: btn=button ...``); unknown roles are written verbatim.
 * ``rect`` is capture-relative ``x,y wxh`` (or ``-``); coords keep ``%g`` precision.
-* ``token`` is the element token, displayed as a 4-char URL-safe base64 prefix (24 bits
+* ``token`` is the element token, displayed as a 3-char URL-safe base64 prefix (18 bits
   instead of the 16 hex chars); the store accepts the prefix or the full token.
 * ``flags`` is optional: compact ``editable``/state codes whose names are in the header legend.
 """

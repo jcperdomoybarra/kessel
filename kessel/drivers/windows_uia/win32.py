@@ -209,7 +209,7 @@ class Win32Api:
             return True
         try:
             result = u.WaitForInputIdle(handle, max(0, int(timeout_s * 1000)))
-            return result == 0  # WAIT_OBJECT_0; WAIT_TIMEOUT / WAIT_FAILED mean not known idle
+            return result != 0x00000102  # only WAIT_TIMEOUT means still busy; WAIT_OBJECT_0/WAIT_FAILED -> idle
         finally:
             k.CloseHandle(handle)
 
