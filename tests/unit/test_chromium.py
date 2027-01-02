@@ -115,7 +115,8 @@ class SwitchNamesTest(unittest.TestCase):
     def test_each_switch_takes_the_title_of_its_row_and_tells_its_state(self):
         got = settings().read()
         self.assertEqual([(e.role, e.label, e.attributes.get("states", [])) for e in got],
-                         [("toggle button", "Accept automatically", []), ("toggle button", "Show reasoning", ["checked"])])
+                         [("toggle button", "Accept automatically", []), ("toggle button", "Show reasoning", ["checked"]),
+                          ("label", "Requests are approved", []), ("label", "Show it in the timeline", [])])
         self.assertEqual((got[0].rect.w, got[0].rect.h), (24, 16))  # where it is drawn, not the 1x1 input
 
     def test_a_switch_level_with_the_second_line_only_still_takes_the_title(self):
@@ -123,26 +124,28 @@ class SwitchNamesTest(unittest.TestCase):
                     s=block(80), t=static("Expand edit tools", 50, 80, parent="s"),
                     s2=block(101), d=static("Two lines of description", 50, 101, parent="s2"),
                     p={"role": PANEL, "box": (442, 101, 24, 16), "parent": "pane"}, w=switch(101, "p"))
-        self.assertEqual(page.names(), [("toggle button", "Expand edit tools")])
+        self.assertEqual(page.names(), [("toggle button", "Expand edit tools"), ("label", "Two lines of description")])
 
     def test_a_row_of_its_own(self):
         page = Page(walked=True, row={"role": PANEL, "box": (0, 80, 500, 40)},
                     left={"role": SECTION, "box": (10, 80, 300, 40), "parent": "row"},
                     t=static("Wrap lines", 10, 82, parent="left"), d=static("In the editor", 10, 100, parent="left"),
                     right={"role": SECTION, "box": (442, 90, 24, 16), "parent": "row"}, w=switch(90, "right"))
-        self.assertEqual(page.names(), [("toggle button", "Wrap lines")])
+        self.assertEqual(page.names(), [("toggle button", "Wrap lines"), ("label", "In the editor")])
 
     def test_no_label_is_borrowed_across_another_control_or_from_afar(self):
         page = Page(walked=True, pane={"role": PANEL, "box": (0, 0, 500, 400)},
                     s=block(20), t=static("Far above", 50, 20, parent="s"),
                     p={"role": PANEL, "box": (442, 200, 24, 16), "parent": "pane"}, w=switch(200, "p"),
                     q={"role": PANEL, "box": (442, 230, 24, 16), "parent": "pane"}, w2=switch(230, "q"))
-        self.assertEqual(page.names(), [])
+        self.assertEqual(page.names(), [("label", "Far above")])  # no control borrows it
 
     def test_only_what_says_it_is_a_switch_or_a_checkbox(self):
         page = settings()
         page.nodes["/w1"].pop("attrs")
-        self.assertEqual(page.names(), [("toggle button", "Show reasoning")])
+        self.assertEqual(page.names(), [
+            ("toggle button", "Show reasoning"), ("label", "Accept automatically"),
+            ("label", "Requests are approved"), ("label", "Show it in the timeline")])
 
     def test_a_link_in_the_description_does_not_hide_the_title(self):
         page = settings(l={"role": LINK, "name": "More", "box": (260, 100, 30, 16), "parent": "s2"})
