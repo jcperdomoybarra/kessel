@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import inspect
 import sys
 import time
 from collections.abc import Callable
@@ -46,6 +47,10 @@ LABEL_LIMIT, VALUE_LIMIT, NODE_LIMIT, WALK_DEADLINE = 120, 500, 4000, 5.0
 MAX_STATIC_LABELS = 20        # read-only Text controls after the actionable controls, at most
 STATIC_MIN_ROOM = 5           # still keep a few on a window with no controls (a status display)
 _STATE_SYSTEM_DEFAULT = 0x100
+_CONTAINER_TYPES = frozenset({LIST, TREE, DATA_GRID, TABLE})
+_HEADER_PARENT_TYPES = _CONTAINER_TYPES
+_TREE_SCOPE_CHILDREN = 2      # UIA TreeScope_Children (also used by FindAll/FindFirstBuildCache)
+_OFFSCREEN_RUN_LIMIT = 2      # consecutive offscreen siblings after the viewport -> stop walking
 
 # property ids
 _P_BOUNDS, _P_CONTROL_TYPE, _P_NAME, _P_HAS_FOCUS, _P_FOCUSABLE, _P_ENABLED = 30001, 30003, 30005, 30008, 30009, 30010
@@ -232,32 +237,191 @@ class ComtypesUiaBackend:
             item_container=bool(get(_P_ITEM_CONTAINER_AVAILABLE)),
         )
 
-    def read_tree(self, hwnd: int, max_nodes: int = NODE_LIMIT) -> tuple[list[UiaNode], bool]:
-        """Control view of a window in document order (the window first) and whether it was cut short."""
+    @staticmethod
+    def _bulk_container(node: UiaNode) -> bool:
+        """A list/tree/table or a virtualized container whose children are worth bulk-filtering."""
+        return node.control_type in _CONTAINER_TYPES or node.item_container
+
+    @staticmethod
+    def _scrollable_container(node: UiaNode) -> bool:
+        """A container whose offscreen flag does not mean its children are offscreen too."""
+        return (
+            node.item_container
+            or node.vertical_percent is not None
+            or node.horizontal_percent is not None
+        )
+
+    def _try_condition(self, automation: Any, prop: int, value: Any) -> Any:
+        try:
+            create = automation.CreatePropertyCondition
+            return self._call(lambda: create(prop, value))
+        except (AttributeError, TypeError, UiaError):
+            return None
+
+    def _find_all_children(
+        self, element: Any, cache: Any, condition: Any, limit: int | None = None
+    ) -> tuple[list[Any], int] | None:
+        """One UIA call for the matching direct children, or None when FindAll is unavailable."""
+        try:
+            find = element.FindAllBuildCache
+        except AttributeError:
+            return None
+        try:
+            found = self._call(lambda: find(_TREE_SCOPE_CHILDREN, condition, cache))
+            if found is None:
+                return [], 0
+
+            def length() -> int:
+                for attr in ("Length", "length"):
+                    value = getattr(found, attr, None)
+                    if value is not None:
+                        return int(value() if callable(value) else value)
+                raise TypeError("no Length on element array")
+
+            count = self._call(length)
+            take = count if limit is None or count <= limit else limit
+            children = []
+            for i in range(take):
+                child = self._call(lambda i=i: found.GetElement(i))
+                if child:
+                    children.append(child)
+            return children, count
+        except UiaError as e:
+            if e.kind == "timeout":
+                raise
+            return None
+        except (AttributeError, TypeError):
+            return None
+
+    def _has_hidden_child(self, element: Any, cache: Any, condition: Any) -> bool:
+        if condition is None:
+            return False
+        try:
+            find = element.FindFirstBuildCache
+        except AttributeError:
+            return False
+        try:
+            return bool(self._call(lambda: find(_TREE_SCOPE_CHILDREN, condition, cache)))
+        except UiaError as e:
+            if e.kind == "timeout":
+                raise
+            return False
+        except (AttributeError, TypeError):
+            return False
+
+    def _probe_headers(self, children: list[Any], node: UiaNode) -> None:
+        for child in children:
+            if node.has_header:
+                break
+            try:  # a transient COM error probing this child must not lose the subtree
+                if self._clean(self._call(lambda: child.GetCachedPropertyValue(_P_CONTROL_TYPE))) == HEADER:
+                    node.has_header = True
+            except UiaError:
+                pass
+
+    def read_tree(
+        self,
+        hwnd: int,
+        max_nodes: int = NODE_LIMIT,
+        *,
+        seen_only: bool = False,
+        max_elements: int | None = None,
+    ) -> tuple[list[UiaNode], bool]:
+        """Control view of a window in document order (the window first) and whether it was cut short.
+
+        With ``seen_only=True`` offscreen subtrees are not walked and huge list/table/tree containers
+        fetch only their on-screen children (via ``FindAllBuildCache`` when available, else a
+        viewport-bounded walker loop).  The defaults keep the full read used by dialogs and tests.
+        """
         automation, _, cache = self._load()
         root = self._call(lambda: automation.ElementFromHandleBuildCache(hwnd, cache))
         walker = self._call(lambda: automation.ControlViewWalker)
         nodes: list[UiaNode] = []
         stack, truncated = [root], False
         deadline = time.monotonic() + WALK_DEADLINE
+        if seen_only and max_elements is not None:
+            node_budget = min(max_nodes, max(1, int(max_elements)) + MAX_STATIC_LABELS + 32)
+        else:
+            node_budget = max_nodes
+        visible_condition = hidden_condition = None
+        conditions_ready = False
         while stack:
-            if len(nodes) >= max_nodes or time.monotonic() > deadline:
+            if len(nodes) >= node_budget or time.monotonic() > deadline:
                 truncated = True
                 break
             element = stack.pop()
             try:
                 node = self._call(lambda: self._node(element))
                 nodes.append(node)
+                if seen_only and node.offscreen and not self._scrollable_container(node):
+                    continue  # its subtree cannot be on-screen; skip all those COM calls
                 children = []
+                bulk = seen_only and self._bulk_container(node)
+                if bulk:
+                    if not conditions_ready:
+                        visible_condition = self._try_condition(automation, _P_OFFSCREEN, False)
+                        hidden_condition = self._try_condition(automation, _P_OFFSCREEN, True)
+                        conditions_ready = True
+                    if visible_condition is not None:
+                        cap = (
+                            max(1, int(max_elements)) + MAX_STATIC_LABELS
+                            if max_elements is not None else node_budget
+                        )
+                        result = self._find_all_children(element, cache, visible_condition, min(cap, node_budget))
+                        if result is not None and result[0]:
+                            children, total = result
+                            if total > len(children):
+                                truncated = True
+                            self._probe_headers(children, node)
+                            scroll_truncated = (
+                                (node.vertical_percent is not None and node.vertical_percent < 99.9)
+                                or (not node.has_header and node.horizontal_percent is not None
+                                    and node.horizontal_percent < 99.9)
+                            )
+                            if scroll_truncated or self._has_hidden_child(element, cache, hidden_condition):
+                                truncated = True
+                            stack.extend(reversed(children))
+                            continue
+                probe_header = node.control_type in _HEADER_PARENT_TYPES or node.item_container
+                offscreen_run = 0
+                seen_visible = False
+                visible_cap = (
+                    max(1, int(max_elements)) + MAX_STATIC_LABELS
+                    if seen_only and bulk and max_elements is not None else None
+                )
+                visible_collected = 0
                 child = self._call(lambda: walker.GetFirstChildElementBuildCache(element, cache))
                 while child:  # a NULL COM pointer is falsy
+                    child_type = None
+                    if probe_header and not node.has_header:
+                        try:  # a transient COM error probing this child must not lose the subtree
+                            child_type = self._clean(
+                                self._call(lambda: child.GetCachedPropertyValue(_P_CONTROL_TYPE)))
+                            if child_type == HEADER:
+                                node.has_header = True
+                        except UiaError:
+                            child_type = None
                     children.append(child)
-                    try:  # a transient COM error probing this child must not lose the subtree
-                        if self._clean(self._call(lambda: child.GetCachedPropertyValue(_P_CONTROL_TYPE))) == HEADER:
-                            node.has_header = True
-                    except UiaError:
-                        pass
-                    if len(children) >= max_nodes or time.monotonic() > deadline:
+                    if bulk and child_type != HEADER:
+                        try:
+                            offscreen = bool(self._clean(
+                                self._call(lambda: child.GetCachedPropertyValue(_P_OFFSCREEN))))
+                        except UiaError:
+                            offscreen = False
+                        if offscreen:
+                            if seen_visible:
+                                offscreen_run += 1
+                                if offscreen_run >= _OFFSCREEN_RUN_LIMIT:
+                                    truncated = True
+                                    break  # past the visible viewport band
+                        else:
+                            seen_visible = True
+                            offscreen_run = 0
+                            visible_collected += 1
+                            if visible_cap is not None and visible_collected >= visible_cap:
+                                truncated = True
+                                break
+                    if len(children) >= node_budget or time.monotonic() > deadline:
                         truncated = True
                         break
                     child = self._call(lambda: walker.GetNextSiblingElementBuildCache(child, cache))
@@ -367,10 +531,27 @@ class UiaClient:
     def error(self) -> str:
         return self.backend.error
 
+    def _read_tree(
+        self, hwnd: int, *, seen_only: bool, max_elements: int
+    ) -> tuple[list[UiaNode], bool]:
+        """Call a backend's ``read_tree`` passing the new hints only when it accepts them."""
+        read_tree = self.backend.read_tree
+        try:
+            parameters = inspect.signature(read_tree).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+        kwargs: dict[str, Any] = {}
+        if accepts_kwargs or "seen_only" in parameters:
+            kwargs["seen_only"] = seen_only
+        if accepts_kwargs or "max_elements" in parameters:
+            kwargs["max_elements"] = max_elements
+        return read_tree(hwnd, **kwargs)
+
     def inspect(
         self, hwnd: int, window_id: str, monitors: list[Monitor], *, seen_only: bool = True, max_elements: int = 200
     ) -> tuple[list[Element], bool, list[tuple[str, float]]]:
-        nodes, truncated = self.backend.read_tree(hwnd)
+        nodes, truncated = self._read_tree(hwnd, seen_only=seen_only, max_elements=max_elements)
         scrolled: list[tuple[str, float]] = []
         for node in nodes[1:]:
             if node.control_type not in (LIST, TREE, DATA_GRID, TABLE):
