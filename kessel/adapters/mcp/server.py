@@ -379,7 +379,7 @@ def needs_visual_supplement(elements: list[Element], width: int = 0, height: int
     """Hybrid apps: <25 % of the AT-SPI controls labeled (OrcaSlicer), or a big window exposing a
     handful of controls (PrusaSlicer: its 3D canvas and icons are invisible to AT-SPI).
     Menu-bar headers do not count: they say nothing about the window below them."""
-    elements = [e for e in elements if e.role != "menu"]
+    elements = [e for e in elements if e.role not in ("menu", "label")]
     if not elements:
         return True
     labeled = sum(1 for e in elements if (e.label or "").strip())

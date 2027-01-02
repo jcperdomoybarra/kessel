@@ -9,7 +9,8 @@ from __future__ import annotations
 import struct
 
 from .atspi import (
-    EDITABLE_ROLES, GLib, ROLE_LABEL, ROLE_NAMES, ROLE_PANEL, ROLE_SCROLL_PANE, STATE_SENSITIVE, A, _left_ms, client_area,
+    EDITABLE_ROLES, GLib, ROLE_NAMES, ROLE_PANEL, ROLE_SCROLL_PANE, STATE_SENSITIVE, STATIC_ROLES, A,
+    _left_ms, client_area,
 )
 
 ROLE_MENU = 33
@@ -77,19 +78,13 @@ def cached(reply: tuple[str, bytes] | None) -> dict:
 
 
 def wanted(tree: dict, found: list) -> list:
-    """The nodes asked their name and place. GTK 4 is mostly containers and labels: only what may be listed, or a
-    label that may name a field or be the spot of a row."""
-    fields = any(role in EDITABLE_ROLES for role, _, _ in tree.values())
-    rows: set = set()
-    for o, (role, _, up) in tree.items():  # parents come before their children
-        if role in ROWS or up in rows:
-            rows.add(o)
-
+    """The nodes asked their name and place. GTK 4 is mostly containers, controls and labels: labels are read
+    too (a field's name, a row's text or the window's visible static text), other containers are not."""
     def asked(o) -> bool:
         if o not in tree:
             return True
         role, _, up = tree[o]
-        return role in ROLE_NAMES or role == ROLE_SCROLL_PANE or (role == ROLE_LABEL and (fields or o in rows)) or (
+        return role in ROLE_NAMES or role in STATIC_ROLES or role == ROLE_SCROLL_PANE or (
             role == ROLE_PANEL and up in tree and bool(tree[up][1][1] & STATE_HAS_POPUP))
 
     return [o for o in found if asked(o)]
@@ -171,7 +166,7 @@ def _name(client, raw: list, kids: dict, extra: dict, end: float) -> None:
         got = rels.get(r[4])
         refs[r[4]] = [tuple(t) for kind, ts in (got[0] if got else []) if kind == RELATION_LABELLED_BY for t in ts]
         if not refs[r[4]]:
-            refs[r[4]] = [o for o in _inside(client, kids, r[4]) if client.tree[o][0] == ROLE_LABEL]
+            refs[r[4]] = [o for o in _inside(client, kids, r[4]) if client.tree[o][0] in STATIC_ROLES]
     asked = list(dict.fromkeys(o for here in refs.values() for o in here))
     said = dict(zip(asked, texts_of(client, asked, end)))
     for r in bare:
@@ -227,7 +222,7 @@ def _pointer_only(client, raw: list, kids: dict, boxes: dict, win_ext, can_click
             continue
         below = list(_inside(client, kids, o))
         covered = [boxes.get(c) for c in below if client.tree[c][0] in ROLE_NAMES]
-        spots = [ext, *(boxes[c] for c in below if client.tree[c][0] == ROLE_LABEL and boxes.get(c))]
+        spots = [ext, *(boxes[c] for c in below if client.tree[c][0] in STATIC_ROLES and boxes.get(c))]
         views, up = [], client.tree[o][2]
         while up in client.tree:  # scrolled out of a view: the click would land on something else
             if client.tree[up][0] == ROLE_SCROLL_PANE and boxes.get(up):

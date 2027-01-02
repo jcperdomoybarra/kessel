@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ...core.engine import APP_UNRESPONSIVE
+from ...core.textmatch import normalize_text
 from ...core.types import Element, Rect, Snapshot, Window
 
 try:  # pure helpers must stay importable where gi is missing (e.g. the 3.11 venv)
@@ -34,13 +35,18 @@ ROLE_NAMES: dict[int, str] = {
 EDITABLE_ROLES = {79, 60, 61, 40, 17, 52}  # entry, text, text box (GTK4), password, document text, spin
 BULK_ROLES = frozenset({56, 91, 26, 13, 47, 58})  # come by the thousand: they only get the room left over
 TEXT_NAMED_ROLES = frozenset({26, 13})  # GtkIconView: no accessible name, the caption is in Text
-# Unlike the older roles, these are also checked for SHOWING when the tree had to be walked (GTK4, Qt)
-SHOWN_ONLY_ROLES = BULK_ROLES | {10, 33, 51, 57}
-DESCRIBED_ROLES = frozenset({43, 129, 62, 35, 8, 45})  # buttons and menu items: an icon alone has only a tooltip
 ROLE_LABEL, ROLE_COMBO_BOX = 29, 11
 ROLE_LIST_ITEM = 32
 VIEW_ITEM_ROLES = BULK_ROLES | {ROLE_LIST_ITEM, 10, 57}  # Qt: SHOWING even when their view is not
 ROLE_STATIC = 116             # a run of text of a web page
+STATIC_ROLES = frozenset({ROLE_LABEL, ROLE_STATIC})  # shown as read-only "label" elements
+STATIC_ROLE_NAMES = {ROLE_LABEL: "label", ROLE_STATIC: "label"}
+MAX_STATIC_TEXTS = 20         # static labels/text listed after controls, at most
+STATIC_MIN_ROOM = 5           # still keep a few on a window with no controls (a status display)
+STATIC_CHARS = 120            # of one static text
+# Unlike the older roles, these are also checked for SHOWING when the tree had to be walked (GTK4, Qt)
+SHOWN_ONLY_ROLES = BULK_ROLES | {10, 33, 51, 57} | STATIC_ROLES
+DESCRIBED_ROLES = frozenset({43, 129, 62, 35, 8, 45})  # buttons and menu items: an icon alone has only a tooltip
 ROLE_LINK = 88
 SWITCH_ROLES = frozenset({7, 44, 62})      # check box, radio button, toggle button
 SWITCH_KINDS = ("switch", "checkbox")      # their ARIA role, as web toolkits tell it
@@ -137,7 +143,7 @@ def client_area(grect, csd, size) -> tuple[float, float, float, float, int] | No
 
 def state_words(role_id: int, state) -> list[str]:
     """What the state of a control says beyond the usual, as short words."""
-    if not state or not any(state):
+    if not state or not any(state) or role_id in STATIC_ROLES:
         return []
     bits, out = state[0], []
     if not bits & STATE_SENSITIVE and role_id not in DOCUMENT_ROLES:
@@ -629,7 +635,8 @@ class AtspiClient:
             return self._careful(obj, app, end, max_bulk)
         try:
             got = self.call(
-                obj, A + "Collection", "GetMatches", self._rule(seen, ROLE_NAMES.keys() - BULK_ROLES),
+                obj, A + "Collection", "GetMatches",
+                self._rule(seen, (set(ROLE_NAMES) - BULK_ROLES) | STATIC_ROLES),
                 ms=_left_ms(end),
             )
         except GLib.Error as e:
@@ -793,7 +800,7 @@ class AtspiClient:
                 self.tree[o] = (node[0], node[1], parent[o])
                 if o != obj:
                     found.append(o)
-                if node[0] not in (ROLE_LABEL, ROLE_IMAGE):
+                if node[0] not in (ROLE_LABEL, ROLE_STATIC, ROLE_IMAGE):
                     opened.append((o, node[2]))
             ask = [o for o, kids in opened if kids is None]
             replies = dict(zip(ask, self.many([(o, A + "Accessible", "GetChildren", None) for o in ask],
@@ -1329,7 +1336,7 @@ class AtspiClient:
         calls = []
         for o in found:
             role = known_roles.get(o)
-            if role is None or role in ROLE_NAMES or role in DOCUMENT_ROLES or role == ROLE_LABEL:
+            if role is None or role in ROLE_NAMES or role in DOCUMENT_ROLES or role in STATIC_ROLES:
                 calls.append((o, *self.prop("Name")))
             if role is None:
                 calls.append((o, A + "Accessible", "GetRole", None))
@@ -1339,7 +1346,7 @@ class AtspiClient:
         got = []
         for o in found:
             role = known_roles.get(o)
-            if role is None or role in ROLE_NAMES or role in DOCUMENT_ROLES or role == ROLE_LABEL:
+            if role is None or role in ROLE_NAMES or role in DOCUMENT_ROLES or role in STATIC_ROLES:
                 name_r = next(rest)
             else:
                 name_r = ("",)
@@ -1362,14 +1369,20 @@ class AtspiClient:
             ext = self._placed(ext_r[0]) if ext_r and placed else None
             if ext and len(ext) == 4 and ext[2] > 0 and ext[3] > 0:
                 self._boxes[o] = tuple(ext)
-            if name_r and role_r and role_r[0] == ROLE_LABEL and ext:
+            if name_r and role_r and role_r[0] in STATIC_ROLES and ext:
                 labels.append((str(name_r[0] or "").strip(), ext, o))
             in_doc = o in self.doc_text
-            if not (name_r and role_r) or role_r[0] not in ROLE_NAMES and not (in_doc and role_r[0] in DOCUMENT_ROLES):
+            if not (name_r and role_r):
                 continue
-            if in_doc and role_r[0] in BULK_ROLES:  # the cells of a text table: their paragraphs say it all
+            rid = role_r[0]
+            if rid in STATIC_ROLES:
+                if not str(name_r[0] or "").strip():
+                    continue
+            elif rid not in ROLE_NAMES and not (in_doc and rid in DOCUMENT_ROLES):
                 continue
-            raw.append([str(name_r[0] or "").strip()[:120], role_r[0], ext, "", o])
+            if in_doc and rid in BULK_ROLES:  # the cells of a text table: their paragraphs say it all
+                continue
+            raw.append([str(name_r[0] or "").strip()[:120], rid, ext, "", o])
 
         if seen_only:
             raw = [r for r in raw if not self._nowhere(r)]
@@ -1385,7 +1398,7 @@ class AtspiClient:
         states = {**known, **self._states([r[4] for r in raw if r[4] not in known], end)}
         captioned = self._name_from_text(raw, end)
         whole = self.walked or should_walk_carefully(app, self.heavy) or bool(self._wide_views)  # labels already read
-        named = self._name_unnamed(raw, states, obj, labels if whole else None, end)
+        named = self._name_unnamed(raw, states, obj, labels if (whole or labels) else None, end)
         extra: dict = {} if self.tree else self._name_rows(raw, states, end, obj)
         named.update(self._name_switches(raw, end, extra, obj))
         if self.tree:
@@ -1393,6 +1406,8 @@ class AtspiClient:
         raw = [r for r in raw if r[0] or r[1] in EDITABLE_ROLES or r[1] in DOCUMENT_ROLES
                or extra.get(r[4], {}).get("unnamed") and r[2] and r[2][2] > 0 and r[2][3] > 0]
         raw = self._read_paragraphs(raw, snap, end)
+        static_raw = [r for r in raw if r[1] in STATIC_ROLES and r[0]]
+        raw = [r for r in raw if r[1] not in STATIC_ROLES]
 
         def is_bulk(r) -> bool:
             return r[1] in BULK_ROLES or not r[0] and extra.get(r[4], {}).get("unnamed", False)
@@ -1406,9 +1421,8 @@ class AtspiClient:
                 room[bulk] -= 1
                 kept.append(r)
         snap.truncated = snap.truncated or len(kept) < len(raw)
-        raw = kept
-
-        self._read_values(raw, end)
+        self._read_values(kept, end)
+        raw = kept + self._static_texts(static_raw, kept, extra, states, win_ext, popup, max_elements)
         if not self.tree and self.origin is None:  # GTK 4 has no screen coordinates to go by; Qt's are done
             self._on_window(raw, obj, win_ext, popup, end)
 
@@ -1420,7 +1434,7 @@ class AtspiClient:
             snap.elements.append(
                 Element(
                     index=len(snap.elements) + 1,
-                    role=ROLE_NAMES.get(role_id) or DOCUMENT_ROLES[role_id],
+                    role=ROLE_NAMES.get(role_id) or STATIC_ROLE_NAMES.get(role_id) or DOCUMENT_ROLES[role_id],
                     label=name,
                     value=value,
                     rect=rect,
@@ -1450,6 +1464,52 @@ class AtspiClient:
         control without a size may still be pressed by its action."""
         ext = r[2]
         return bool(ext) and (NOWHERE in ext[:2] or (r[1] in BULK_ROLES and (ext[2] <= 0 or ext[3] <= 0)))
+
+    def _static_texts(self, static: list, kept: list, extra: dict, states: dict, win_ext,
+                      popup: set, max_elements: int) -> list:
+        """Visible read-only labels/text that add information: after the controls, capped and deduplicated.
+        Labels already used to name a control, duplicates of a control's label/value and repeated texts are
+        skipped, so a page of prose or a form's field labels never drowns the actionable controls or the
+        token budget."""
+        if not static:
+            return []
+        room = max(0, max_elements - len(kept))
+        if not room:
+            return []
+        used = {o for attrs in extra.values() for o in (attrs.get("label_refs") or ())}
+        seen = set()
+        for r in kept:
+            for text in (r[0], r[3]):
+                if text:
+                    seen.add(normalize_text(text))
+        cap = min(MAX_STATIC_TEXTS, max(STATIC_MIN_ROOM, len(kept) // 2), room)
+        out = []
+        for r in static:
+            if len(out) >= cap:
+                break
+            o, ext = r[4], r[2]
+            if o in used:
+                continue
+            text = " ".join(str(r[0] or "").split())[:STATIC_CHARS].strip()
+            if not text:
+                continue
+            if o in states and states[o] and not states[o][0] & STATE_SHOWING:
+                continue
+            if not ext or len(ext) != 4:
+                continue
+            x, y, w, h = ext
+            if w <= 0 or h <= 0 or NOWHERE in ext[:2]:
+                continue
+            if win_ext and len(win_ext) == 4 and o not in popup:
+                if not (0 <= x + w / 2 < win_ext[2] and 0 <= y + h / 2 < win_ext[3]):
+                    continue
+            norm = normalize_text(text)
+            if not norm or norm in seen:
+                continue
+            seen.add(norm)
+            r[0] = text
+            out.append(r)
+        return out
 
     def _states(self, objs: list, end: float) -> dict:
         objs = list(dict.fromkeys(objs))
@@ -1791,7 +1851,7 @@ class AtspiClient:
             except Exception:
                 labels_by_holder[holder] = []
         raw_labels = [(r[0], r[2], r[4]) for r in raw
-                      if r[1] == ROLE_LABEL and r[0] and r[2] and r[2][2] > 0 and r[2][3] > 0]
+                      if r[1] in STATIC_ROLES and r[0] and r[2] and r[2][2] > 0 and r[2][3] > 0]
         window_labels: list | None = None
 
         def from_window() -> list:
@@ -1808,7 +1868,7 @@ class AtspiClient:
             return window_labels
 
         # what a control of its own says (a button in the row) is not the row's name; labels are text, not controls
-        own = [r[2] for r in raw if r[0] and r[1] not in (ROLE_LABEL, ROLE_STATIC)
+        own = [r[2] for r in raw if r[0] and r[1] not in STATIC_ROLES
                and r[2] and r[2][2] > 0]
         out = {}
 
@@ -1969,8 +2029,8 @@ class AtspiClient:
         if not still:
             return source
         raw_labels = [(r[0], r[2], r[4]) for r in raw
-                      if r[1] == ROLE_LABEL and r[0] and r[2] and r[2][2] > 0 and r[2][3] > 0]
-        own = [r[2] for r in raw if r[0] and r[1] not in (ROLE_LABEL, ROLE_STATIC)
+                      if r[1] in STATIC_ROLES and r[0] and r[2] and r[2][2] > 0 and r[2][3] > 0]
+        own = [r[2] for r in raw if r[0] and r[1] not in STATIC_ROLES
                and r[2] and r[2][2] > 0]
         try:
             ups = self._ask([r[4] for r in still], *self.prop("Parent"), end=end)
@@ -2087,7 +2147,7 @@ class AtspiClient:
         if obj in self._wide_views or (self._wide_views and obj == self._window):
             return []
         try:
-            got = self.call(obj, A + "Collection", "GetMatches", self._rule(True, (ROLE_LABEL,), MAX_LABELS),
+            got = self.call(obj, A + "Collection", "GetMatches", self._rule(True, STATIC_ROLES, MAX_LABELS),
                             ms=_left_ms(end))
         except GLib.Error:
             return []

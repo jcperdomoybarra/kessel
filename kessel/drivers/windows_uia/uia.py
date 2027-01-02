@@ -43,6 +43,8 @@ _LISTED_ROLES = CLICKABLE_ROLES | TEXT_FIELD_ROLES | {"slider"}
 PRESS_PATTERNS = frozenset({"invoke", "toggle", "selection_item"})
 
 LABEL_LIMIT, VALUE_LIMIT, NODE_LIMIT, WALK_DEADLINE = 120, 500, 4000, 5.0
+MAX_STATIC_LABELS = 20        # read-only Text controls after the actionable controls, at most
+STATIC_MIN_ROOM = 5           # still keep a few on a window with no controls (a status display)
 _STATE_SYSTEM_DEFAULT = 0x100
 
 # property ids
@@ -386,6 +388,8 @@ class UiaClient:
                 continue
             scrolled.append((" ".join(node.name.split()), percent))
         elements: list[Element] = []
+        static: list[tuple[UiaNode, str]] = []
+        cut = False
         for node in nodes[1:]:  # the first node is the window itself
             role = role_of(node)
             name = " ".join(node.name.split())
@@ -395,10 +399,28 @@ class UiaClient:
                 continue  # an open menu's container, not something to press
             if seen_only and (node.offscreen or node.rect is None):
                 continue
+            if role == "label":
+                static.append((node, name))
+                continue
             if len(elements) >= max_elements:
-                return elements, True, scrolled
+                cut = True
+                continue
             elements.append(self._element(len(elements) + 1, node, role, window_id, monitors))
-        return elements, truncated, scrolled
+        seen = {" ".join((e.label or "").split()).casefold() for e in elements}
+        seen |= {" ".join((e.value or "").split()).casefold() for e in elements}
+        room = max(0, max_elements - len(elements))
+        cap = min(MAX_STATIC_LABELS, max(STATIC_MIN_ROOM, len(elements) // 2), room)
+        added = 0
+        for node, name in static:
+            if added >= cap:
+                break
+            norm = " ".join(name.split()).casefold()
+            if not norm or norm in seen:
+                continue
+            seen.add(norm)
+            elements.append(self._element(len(elements) + 1, node, "label", window_id, monitors))
+            added += 1
+        return elements, truncated or cut, scrolled
 
     def _element(
         self, index: int, node: UiaNode, role: str, window_id: str, monitors: list[Monitor]

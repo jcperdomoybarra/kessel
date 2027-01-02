@@ -88,7 +88,7 @@ class RolesReadTest(unittest.TestCase):
         self.assertEqual([(e.role, e.label) for e in snap.elements], [
             ("menu", "Archivo"), ("menu item", "Eliminar"), ("table cell", "informe.pdf"), ("tree item", "src"),
             ("column header", "Nombre"), ("slider", "Volumen"), ("column header", "Peso"),
-            ("spin button", "Copias"), ("icon", "Fotos")])
+            ("spin button", "Copias"), ("icon", "Fotos"), ("label", "Solo texto")])
         spin = snap.elements[7]
         self.assertEqual((spin.value, is_editable(spin)), ("3", True))
 

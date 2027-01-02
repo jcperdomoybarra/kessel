@@ -100,7 +100,7 @@ def _close_prompt_buttons(elements: list[Element]) -> list[str]:
     has_dialog = any(e.role.lower() in CLOSE_PROMPT_ROLES for e in elements)
     found: dict[str, str] = {}
     for e in elements:
-        if not (has_dialog or "button" in e.role.lower()):
+        if e.role == "label" or not (has_dialog or "button" in e.role.lower()):
             continue
         key = re.sub(r"[_&…]|\.{3}", "", (e.label or "").replace("’", "'")).strip().lower()
         if key in known:
@@ -341,11 +341,12 @@ def _snap_size(snap: Snapshot) -> tuple[int, int]:
 
 def _poor_read(snap: Snapshot) -> bool:
     """A large window that AT-SPI barely describes: a few controls, or nearly all of them unlabeled.
-    Menu-bar headers do not count. Never for a DOM (CDP) read or a window of unknown size."""
+    Menu-bar headers and static labels do not count as controls. Never for a DOM (CDP) read or a window of
+    unknown size."""
     width, height = _snap_size(snap)
     if snap.mode == "cdp" or width * height < LARGE_WINDOW_PX:
         return False
-    content = [e for e in snap.elements if e.role != "menu"]
+    content = [e for e in snap.elements if e.role not in ("menu", "label")]
     if len(content) <= POOR_READ_MAX_CONTROLS:
         return True
     return sum(bool((e.label or e.value).strip()) for e in content) / len(content) < 0.25
@@ -1985,7 +1986,8 @@ class MtpRunner:
         snap = self.ctx.last_snapshot
         if snap is None or not snap.elements:
             return None
-        ranked = [(r, e) for e in snap.elements if (r := textmatch.rank_label(e.label, match)) is not None]
+        ranked = [(r, e) for e in snap.elements if e.role != "label"
+                  and (r := textmatch.rank_label(e.label, match)) is not None]
         # A row named from its text (a file dialog's places) wins only over cells and icons it matches better than
         rows = [(r, e) for r, e in ranked if e.attributes.get("row_text")]
         ranked = [(r, e) for r, e in ranked if not e.attributes.get("row_text")]
