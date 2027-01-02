@@ -53,9 +53,9 @@ from kessel.core.types import ActionResult, Element, Rect, Snapshot, Window
 MAX_STEPS = 20
 NARROW_WINDOW_MAX_WIDTH = 1000  # tiled windows narrower than this get one temporary maximize retry
 MAXIMIZE_SETTLE_S = 0.35
-# Drivers with ``reports_modal`` only (X11, Hyprland): a dialog is mapped / unmapped some ms after the click or key.
-MODAL_SETTLE_S = 0.2
-MODAL_POLL_S = 0.02  # where the driver can tell that no window is on its way (``windows_settled``)
+# Drivers with ``reports_modal`` only (X11, Hyprland, Windows): a dialog is mapped / unmapped some ms after the click or key.
+MODAL_SETTLE_S = 0.2  # upper bound while the driver says a window may still be on its way
+MODAL_POLL_S = 0.02  # short poll interval, and the fallback grace where the driver cannot report pending windows
 INPUT_OPS = frozenset({"click_text", "click_xy", "type", "keys", "press", "fill", "scroll"})
 DIALOG_TRIGGER_OPS = frozenset({"click_text", "click_xy", "keys", "press"})  # plus any submit
 RETURN_IMAGE_MODES = ("on_failure", "always", "never")
@@ -906,9 +906,17 @@ class MtpRunner:
         return fn if callable(fn) and self.ctx.window_id is not None else None
 
     def _settle_dialogs(self) -> None:
+        """Give a dialog opened by the last input a moment to appear before the next step.
+
+        Drivers that report whether windows are settled (Hyprland, X11, Windows) poll until the application
+        has finished handling the input, bounded by MODAL_SETTLE_S, and stop as soon as it has. A driver with
+        no such report (a duck-typed/legacy driver) only gets one short MODAL_POLL_S grace instead of a blind
+        0.2 s pause on every click; the caller checks ``blocking_modal`` right after, so an immediately opened
+        dialog is still caught before anything is sent.
+        """
         if self.ctx.dialog_pending and self.engine.reports_modal:
             if (settled := self._windows_settled()) is None:
-                self._sleep(MODAL_SETTLE_S)
+                self._sleep(MODAL_POLL_S)
             else:
                 deadline = self._clock() + MODAL_SETTLE_S
                 self._sleep(MODAL_POLL_S)

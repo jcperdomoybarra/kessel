@@ -183,6 +183,19 @@ class WindowsUiaDriver(OSDriver):
             return []
         return [self._window(i, foreground, monitors, listed) for i in listed.values()]
 
+    def windows_settled(self, window_id: str) -> bool:
+        """False while the window's process is still handling the input just sent (a dialog may still map)."""
+        info = self._info(window_id)
+        if info is None or info.pid <= 0:
+            return True
+        idle = getattr(self.win32, "wait_input_idle", None)
+        if not callable(idle):
+            return True
+        try:
+            return bool(idle(info.pid, 0.0))
+        except Exception:
+            return True
+
     def move_window(self, window_id: str, workspace: str, *, follow: bool = False) -> ActionResult:
         return _fail("move_window", "not_supported",
                      "Windows has no public API to move another application's window between virtual desktops.")
