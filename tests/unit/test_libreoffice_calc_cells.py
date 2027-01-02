@@ -214,11 +214,21 @@ class CalcCellsTest(unittest.TestCase):
         self.assertFalse(any(m == "GetMatches" for m, role, _ in client.calls if role == TABLE))
 
     def test_blank_grid_cells_do_not_flood_the_result(self):
-        values = {(ROWS - 1, COLS - 1): {"name": "A1"}}
+        # Real LibreOffice Calc gives every cell its coordinate ("A1", "D1") as accessible Name
+        # even when blank; only cells with Text or Value are populated.
+        values = {
+            (0, 0): {"name": "A1", "text": "Producto"},
+            (0, 3): {"name": "D1"},  # bare coordinate, empty text -> must be filtered out
+            (ROWS - 1, COLS - 1): {"name": "H12", "text": "31.40"},
+        }
         client = calc_client(values)
         got = labels(client)
-        self.assertEqual(got, [("button", "Suma"), ("table cell", "A1")])
-        self.assertFalse(any(e.label == "" for e in client.inspect_window_mapped(
+        self.assertEqual(got, [
+            ("button", "Suma"),
+            ("table cell", "A1: Producto"),
+            ("table cell", "H12: 31.40"),
+        ])
+        self.assertFalse(any(e.label in ("", "D1") for e in client.inspect_window_mapped(
             Window("w", 1, "soffice", "Calc")).elements))
 
     def test_an_expired_deadline_is_honoured(self):

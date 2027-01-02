@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -60,6 +61,7 @@ ROLE_MENU, ROLE_MENU_BAR = 33, 34
 ROLE_FILE_CHOOSER = 19
 ROLE_DOCUMENT_TEXT = 94
 ROLE_SHEETS = 92  # LibreOffice Calc: the container of its sheet tables
+_CALC_ADDR = re.compile(r"^[A-Z]{1,3}[1-9]\d*$")  # Calc names every cell by its coordinate (even blank ones)
 ROLE_TABLE_CELL = 56
 ROLE_PANEL, ROLE_SCROLL_PANE, ROLE_IMAGE = 39, 49, 27
 GTK4_MAX_NODES = 6000          # of a GTK 4 window: it is all containers, a calendar has 2000; BUDGET bounds the time
@@ -1096,16 +1098,23 @@ class AtspiClient:
         return seen
 
     def _populated_cells(self, cells: list, end: float) -> list:
-        """The cells among ``cells`` whose accessible name, text or value is not blank. A nameless cell
-        whose content is in Text or Value is given that content as its label so it is not dropped later."""
+        """The cells among ``cells`` whose accessible name, text or value is not blank. LibreOffice Calc
+        names every cell by its coordinate (``A1``, ``D1``) even when empty, so a bare coordinate is kept
+        only if its Text or Value is non-empty, and formatted as ``A1: content``."""
         objs = list(dict.fromkeys(c for c, _ in cells))
         if not objs:
             return []
         keep: set = set()
+        addr_of: dict = {}
         if time.perf_counter() < end:
             names = self._ask(objs, *self.prop("Name"), end=end)
             for o, r in names.items():
-                if r and str(r[0] or "").strip():
+                name = str(r[0] or "").strip() if r else ""
+                if not name:
+                    continue
+                if _CALC_ADDR.match(name):
+                    addr_of[o] = name
+                else:
                     keep.add(o)
         bare = [o for o in objs if o not in keep]
         if bare and time.perf_counter() < end:
@@ -1117,7 +1126,7 @@ class AtspiClient:
                 text = " ".join(str(text or "").split())
                 if text:
                     keep.add(o)
-                    self._cell_labels[o] = text[:120]
+                    self._cell_labels[o] = (f"{addr_of[o]}: {text}" if o in addr_of else text)[:120]
                     self._cell_text_named.add(o)
         bare = [o for o in objs if o not in keep]
         if bare and time.perf_counter() < end:
@@ -1126,9 +1135,15 @@ class AtspiClient:
             except Exception:
                 vals = {}
             for o, v in vals.items():
-                if v and v[0] is not None and str(v[0]).strip():
+                if not (v and v[0] is not None):
+                    continue
+                # LibreOffice Calc reports CurrentValue=0.0 for completely blank cells (a real "0" has Text="0").
+                if o in addr_of and v[0] == 0:
+                    continue
+                val = str(v[0]).strip()
+                if val:
                     keep.add(o)
-                    self._cell_labels[o] = str(v[0]).strip()[:120]
+                    self._cell_labels[o] = (f"{addr_of[o]}: {val}" if o in addr_of else val)[:120]
         return [(c, rc) for c, rc in cells if c in keep]
 
     def _sample_view(self, obj, view, max_bulk: int, end: float) -> list:
@@ -1549,9 +1564,7 @@ class AtspiClient:
                 continue
             if in_doc and rid in BULK_ROLES:  # the cells of a text table: their paragraphs say it all
                 continue
-            label = str(name_r[0] or "").strip()[:120]
-            if not label and o in self._cell_labels:
-                label = self._cell_labels[o]
+            label = self._cell_labels.get(o) or str(name_r[0] or "").strip()[:120]
             raw.append([label, rid, ext, "", o])
 
         if seen_only:
